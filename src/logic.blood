@@ -124,9 +124,7 @@ pub fn LogicEngine.evaluate_targets(
             continue
         }
         for eff in tool.add_effects {
-            let list = providers.remove(eff) ?? []
-            list.push(i)
-            providers.insert(eff.clone(), move list)
+            providers.push_entry(eff.clone(), i)
         }
     }
 
@@ -184,6 +182,170 @@ pub fn LogicEngine.evaluate_targets(
         }
     }
     results
+}
+
+/// Zero-rebuild O(|target_ids|) indexed Horn-clause evaluation reusing `HybridToolIndex`'s
+/// precomputed `id_to_idx` and `effect_providers` tables, checking static constraints lazily
+/// ONLY for touched tools (eliminating O(N) map rebuilds & clones at N=2,500!).
+pub fn LogicEngine.evaluate_targets_indexed(
+    engine: LogicEngine,
+    tools: [ToolDescriptor],
+    target_ids: [str],
+    world: WorldState,
+    index: HybridToolIndex,
+) -> Map<str, Feasibility> {
+    if !index.matches_slice(tools) {
+        return engine.evaluate_targets(tools, target_ids, world)
+    }
+
+    let results: Map<str, Feasibility> = Map.with_capacity(target_ids.len())
+    for ti in 0u64..target_ids.len() {
+        let tid = target_ids[ti]
+        let .Some(slot) = index.slot_of(tid) else { continue }
+        let tool = tools[slot]
+
+        if check_static_constraints(tool, world) is .Some(reason) {
+            results.insert(tool.id.clone(), Feasibility.Blocked { reason: move reason })
+            continue
+        }
+
+        let missing: Vec<str> = []
+        for p in tool.preconditions {
+            if !world.has(p) { missing.push(p.clone()) }
+        }
+        if missing.is_empty() {
+            results.insert(tool.id.clone(), Feasibility.Ready)
+            continue
+        }
+
+        let visiting: Set<str> = Set.new()
+        let _ = visiting.insert(tool.id.clone())
+        match engine.resolve_predicates_indexed(
+            missing.view_of(),
+            world,
+            tools,
+            index,
+            mut visiting,
+            engine.max_chain_depth,
+        ) {
+            .Some((chain, depth)) => {
+                results.insert(
+                    tool.id.clone(),
+                    Feasibility.Reachable {
+                        missing: move missing,
+                        prerequisite_chain: move chain,
+                        depth,
+                    },
+                )
+            },
+            .None => {
+                let joined = std.text.join(missing, ", ")
+                results.insert(
+                    tool.id.clone(),
+                    Feasibility.Blocked {
+                        reason: "unsatisfiable preconditions: [$joined]",
+                    },
+                )
+            },
+        }
+    }
+    results
+}
+
+priv fn LogicEngine.resolve_predicates_indexed(
+    engine: LogicEngine,
+    predicates: [str],
+    world: WorldState,
+    tools: [ToolDescriptor],
+    index: HybridToolIndex,
+    mut visiting: Set<str>,
+    remaining_depth: u64,
+) -> Option<(Vec<str>, u64)> {
+    if predicates.len() == 0 { return .Some(([], 0)) }
+    if remaining_depth == 0 { return .None }
+
+    let combined_chain: Vec<str> = []
+    let seen_in_chain: Set<str> = Set.new()
+    let max_depth: u64 = 0
+    let established: Set<str> = world.predicates.clone()
+
+    for pi in 0u64..predicates.len() {
+        let pred = predicates[pi]
+        if established.contains(pred) { continue }
+        let .Some(cand_slots) = index.effect_provider_slots(pred) else { return .None }
+
+        let best_choice: Option<ChoicePlan> = .None
+        for ci in 0u64..cand_slots.len() {
+            let slot = cand_slots[ci]
+            let cand_tool = tools[slot]
+            if visiting.contains(cand_tool.id) { continue }
+            if check_static_constraints(cand_tool, world).is_some() { continue }
+
+            let sub_missing: Vec<str> = []
+            for p in cand_tool.preconditions {
+                if !established.contains(p) { sub_missing.push(p.clone()) }
+            }
+
+            let _ = visiting.insert(cand_tool.id.clone())
+            let resolved: Option<(Vec<str>, u64)> = if sub_missing.is_empty() {
+                .Some(([], 1))
+            } else {
+                match engine.resolve_predicates_indexed(
+                    sub_missing.view_of(),
+                    world,
+                    tools,
+                    index,
+                    mut visiting,
+                    remaining_depth - 1,
+                ) {
+                    .Some((sub_chain, sub_d)) => .Some((move sub_chain, sub_d + 1)),
+                    .None => .None,
+                }
+            }
+            let _ = visiting.remove(cand_tool.id)
+
+            if resolved is .Some((sub_chain, depth)) {
+                let full: Vec<str> = Vec.with_capacity(sub_chain.len() + 1)
+                for s in sub_chain { full.push(s.clone()) }
+                full.push(cand_tool.id.clone())
+                let cost_rank = cand_tool.annotations.cost_tier.rank()
+                let is_better = match best_choice {
+                    .None => true,
+                    .Some(prev) => {
+                        if full.len() != prev.chain.len() {
+                            full.len() < prev.chain.len()
+                        } else if cost_rank != prev.cost_rank {
+                            cost_rank < prev.cost_rank
+                        } else {
+                            cand_tool.id < tools[prev.chosen_slot].id
+                        }
+                    },
+                }
+                if is_better {
+                    best_choice = .Some(ChoicePlan {
+                        chain: move full,
+                        depth,
+                        cost_rank,
+                        chosen_slot: slot,
+                    })
+                }
+            }
+        }
+
+        let .Some(chosen) = best_choice else { return .None }
+        if chosen.depth > max_depth { max_depth = chosen.depth }
+        for tid in chosen.chain {
+            if seen_in_chain.insert(tid.clone()) {
+                combined_chain.push(tid.clone())
+            }
+            if index.slot_of(tid) is .Some(cs) {
+                for eff in tools[cs].add_effects {
+                    let _ = established.insert(eff.clone())
+                }
+            }
+        }
+    }
+    .Some((move combined_chain, max_depth))
 }
 
 priv struct ChoicePlan {

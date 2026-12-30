@@ -597,7 +597,7 @@ pub fn McpStreamableHttpClient.call_tool(
 pub fn run_mcp_stdio_demo_server(
     workspace_root: str,
     rug_pull_after: Option<u64>,
-) needs { std.sys.Stdio, std.sys.Fs } fails { LatticeError } {
+) needs { std.sys.Stdio, std.sys.Fs } {
     let in_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
     let list_count: u64 = 0
 

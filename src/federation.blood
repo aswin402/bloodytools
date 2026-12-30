@@ -465,7 +465,7 @@ pub fn serve_federated_forever(
     bind_addr: str,
     mut state: RouterState,
     mut hub: FederatedHub,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { LatticeError } {
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Random } fails { LatticeError } {
     let addr = parse_socket_addr_loose(bind_addr)?
     let listener = match try std.sys.Net.listen(addr, std.sys.ListenOptions {}) {
         .Ok(fd) => fd,

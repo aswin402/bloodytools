@@ -45,6 +45,7 @@ pub struct VariantSummary {
     pub avg_latency_us: f64
 }
 
+@derive(Copy)
 pub struct ScalePoint {
     pub catalog_size: u64
     pub index_build_ms: f64
@@ -1051,7 +1052,7 @@ pub fn run_ablation_suite(catalog_size: u64) -> Vec<VariantSummary> {
             } else if v_idx == 5u64 {
                 let plan = goldilocks.select_with_aligner(
                     sc.query, approved.view_of(), index, embedder, graph, sc.world,
-                    slm_8k, sc.prev_tool.clone(), empty_prev, .None, true,
+                    slm_8k, sc.prev_tool, empty_prev, .None, true,
                 )
                 for s in plan.selected {
                     selected_ids.push(s.tool_id.clone())
@@ -1061,7 +1062,7 @@ pub fn run_ablation_suite(catalog_size: u64) -> Vec<VariantSummary> {
             } else {
                 let plan = goldilocks.select_with_aligner(
                     sc.query, approved.view_of(), index, embedder, graph, sc.world,
-                    slm_8k, sc.prev_tool.clone(), empty_prev, .None, false,
+                    slm_8k, sc.prev_tool, empty_prev, .None, false,
                 )
                 for s in plan.selected {
                     selected_ids.push(s.tool_id.clone())
@@ -1203,7 +1204,7 @@ pub fn run_scale_benchmark() -> Vec<ScalePoint> {
             let t0 = std.perf.now_ns()
             let plan = opt.select_with_aligner(
                 sc.query, approved.view_of(), index, embedder, graph, sc.world,
-                budget, sc.prev_tool.clone(), empty, .None, false,
+                budget, sc.prev_tool, empty, .None, false,
             )
             latencies_us.push((std.perf.now_ns() - t0).to_f64() / 1_000.0)
             sum_selected += plan.selected.len()

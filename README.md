@@ -77,10 +77,10 @@ Modern AI agents break down when connected to hundreds or thousands of MCP and U
 * **99.86% Token Reduction at 500 Tools (99.97% at 2,500 Tools):** Compresses 112,587 DumpAll schema tokens down to **159 tokens/turn** while maintaining **100.0% recall, 100.0% precision, 100.0% F1, and 0.0% trap leakage**.
 * **100.0% KV-Cache Prefix Stability:** Two-Plane Wire Commitment pins Plane 0 with SHA-256 and advertises only 4 stable bridge meta-tools (`lattice.plan`, `lattice.call`, `lattice.exec`, `lattice.state`) over MCP `2025-03-26`.
 * **Zero-Trust Security Kernel (10/10 Attacks Blocked, 0/60 False Positives):** 3-stage `MCP-Guard` poisoning/shadowing scanner, `ETDI` SHA-256 manifest rug-pull pinning, `(Confidentiality, Integrity)` product-lattice Information Flow Control, monotonic `MiniScope` policies, and hash-chained audit logs.
-* **Three Ship-Ready Targets from One Codebase:**
-  * **2.1 MB** native CLI & standalone MCP/HTTP router daemon (`bloodytools`)
-  * **739 KB** C11 shared library + auto-generated header (`libbloodytools.so` + [`include/bloodytools.h`](include/bloodytools.h))
-  * **474 KB** standalone WebAssembly module (`bloodytools.wasm`, `wasm32-unknown-unknown`)
+* **Three Ship-Ready Targets from One Codebase (`--lto full`):**
+  * **2.3 MB** native CLI & concurrent MCP/HTTP router daemon (`bloodytools`)
+  * **871 KB** stateful C11 shared library + auto-generated header (`libbloodytools.so` + [`include/bloodytools.h`](include/bloodytools.h))
+  * **525.4 KB** raw (**211.6 KB** gzipped) freestanding WebAssembly module (`bloodytools.wasm`, `wasm32-unknown-unknown`, **0 imports**)
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -89,61 +89,68 @@ Modern AI agents break down when connected to hundreds or thousands of MCP and U
 Rebuilding in native Blood unlocks structural safety and runtime guarantees directly in the type system:
 
 1. **Compile-Time Single-Use Approvals (`linear struct OneShotApproval`):** In [`src/approval.blood`](src/approval.blood), Blood's linear type checker statically prevents cloning, replaying, or dropping a human-in-the-loop approval token without consuming or cancelling it.
-2. **Leak-Free Subprocess & Socket Lifecycles:** `McpStdioClient` ([`src/mcp.blood`](src/mcp.blood)) and `FederatedHub` ([`src/federation.blood`](src/federation.blood)) linearly own `std.sys.IoChild` pipes (reaped via `Vec.drain_with`), guaranteeing zero zombie MCP servers on every return and failure path.
-3. **Algebraic Effect Parallelism (`shareable service ToolDispatcher`):** [`src/scheduler.blood`](src/scheduler.blood) replaces heap-boxed `Arc<dyn Fn + Send + Sync>` closures with a zero-indirection `shareable service` dispatched across cores via `std.tasks.par_map` (`PoolTasks`).
-4. **O(out-degree) Adjacency-Map Markov Graph:** [`src/graph.blood`](src/graph.blood) uses nested adjacency maps (`Map<str, Map<str, f64>>`) for constant-locality transition priors and successor prediction.
-5. **Zero-Vtable Embedders & Built-In Header/WASM Generation:** `enum EmbedderKind` supports 128-D `SubwordHash`, 256-D `SemanticConcept` (20 orthogonal domain clusters), and live Ollama `/api/embed` with zero dynamic dispatch, while `@export("bt_*")` generates `include/bloodytools.h` and `bloodytools.wasm` directly from `blood build`.
+2. **Leak-Free Subprocess & Socket Lifecycles:** `McpStdioClient` ([`src/mcp.blood`](src/mcp.blood)), `FederatedHub` ([`src/federation.blood`](src/federation.blood)), and the concurrent `PoolTasks` TCP router ([`src/server.blood`](src/server.blood)) linearly own OS pipes, sockets, and channels (`Channel.close_drain` + `Vec.drain_with`), guaranteeing zero zombie servers or leaked FDs on every exit path.
+3. **SIMD `f32x8` Contiguous Slabs & Zero-Rebuild Planning:** [`src/index.blood`](src/index.blood), [`src/logic.blood`](src/logic.blood), and [`src/goldilocks.blood`](src/goldilocks.blood) score flat `f32` embedding slabs via dual-FMA `std.simd.f32x8` lanes with precomputed Horn effect-provider tables and zero-string-clone ranking — reaching **513 µs P50 at 2,500 tools** (**2.81× faster** than the original Rust implementation).
+4. **Generation-Tagged, Zero-`unsafe` C11 & Freestanding WASM Handles:** [`src/abi_exports.blood`](src/abi_exports.blood) stores stateful engines inside Blood's cross-thread, type-checked `std.hot` handle table — double-free and use-after-free cleanly return `-6` with zero UB, while `blood build --emit cdylib` generates [`include/bloodytools.h`](include/bloodytools.h) and a **0-import** `bloodytools.wasm` directly.
+5. **HashDoS-Hardened HTTP Headers & Algebraic Effect Parallelism:** Untrusted HTTP headers use OS-CSPRNG-keyed `std.SecureMap` (SipHash-1-3), and [`src/scheduler.blood`](src/scheduler.blood) dispatches read batches across cores via a zero-indirection `shareable service ToolDispatcher` on `std.tasks.par_map`.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
 ### Architecture
 
-31 zero-dependency modules (`std` only) organized in 6 cohesive layers:
+32 zero-dependency modules (`std` only) organized in 6 cohesive layers:
 
 | Layer | Modules | Responsibilities |
 | --- | --- | --- |
 | **Layer 0 — Foundation** | `error`, `crypto`, `types`, `json_parse` | Pure-Blood FIPS 180-4 SHA-256, FNV-1a, canonical RFC 8259 JSON, strict & SLM-lenient JSON parsers, IFC product lattice |
-| **Layer 1 & 2 — Registry, Retrieval & Learning** | `registry`, `index`, `graph`, `online_learning` | ETDI SHA-256 pinning, rug-pull quarantine, inverted-posting BM25+ + TDWA vectors, anti-pattern negation, Markov priors, Beta-Bernoulli circuit breaker, EMA metric aligner |
-| **Layer 3 & 4 — Planning, Compiler & Wire** | `logic`, `goldilocks`, `compiler`, `wire` | Bounded Horn-clause backward chaining, `MiniScope`, 78/22 Facility Location + Jevons penalty, TSCG compact compiler, Opaque Locked-Step Banner, Universal Polyglot Parser, Plane-0 KV-cache wire |
+| **Layer 1 & 2 — Registry, Retrieval & Learning** | `registry`, `index`, `graph`, `online_learning` | ETDI SHA-256 pinning, rug-pull quarantine, inverted-posting BM25+ + SIMD `f32x8` TDWA slabs, anti-pattern negation, Markov priors, Beta-Bernoulli circuit breaker, EMA metric aligner |
+| **Layer 3 & 4 — Planning, Compiler & Wire** | `logic`, `goldilocks`, `compiler`, `wire` | Zero-rebuild Horn-clause backward chaining, `MiniScope`, 78/22 Facility Location + Jevons penalty, TSCG compact compiler, Opaque Locked-Step Banner, Universal Polyglot Parser, Plane-0 KV-cache wire |
 | **Layer 5 — Zero-Trust Security & Observability** | `security`, `approval`, `audit`, `prefetch`, `telemetry` | 3-stage `MCP-Guard`, product-lattice IFC (`$ref_N`), monotonic `PolicyEngine`, `linear OneShotApproval`, hash-chained JSONL audit log, 6-point speculative read prefetch cache, OTLP/JSON traces |
 | **Layer 6 — Runtime, Skills, Delegation & Code-Mode** | `scheduler`, `harness`, `skills`, `delegation`, `codemode` | Lock-partitioned parallel scheduler, unified `ToolLattice` facade, L0→L1→L2 `SKILL.md` progressive disclosure, role-scoped child delegation (`$child_`), sandboxed `lattice.exec` VM |
-| **Transports, Gateway, ABI & Evals** | `http_client`, `mcp`, `utcp`, `server`, `federation`, `abi_exports`, `bench`, `evals`, `main` | Pure-Blood HTTP/1.1 + SSE, MCP `2025-03-26` (`stdio` & Streamable HTTP), proxy-free UTCP, 4-tool MCP bridge + 17 REST routes, `tool-lattice.json` federation, `@export("bt_*")` C11/WASM ABI, benchmarks & CLI |
+| **Transports, Gateway, ABI & Evals** | `http_client`, `mcp`, `utcp`, `server`, `federation`, `abi_exports`, `bench`, `evals`, `live_eval`, `main` | Pure-Blood HTTP/1.1 + SSE, MCP `2025-03-26` (`stdio` & Streamable HTTP), proxy-free UTCP, concurrent `PoolTasks` router + active background Markov prefetch + `SecureMap` headers, `tool-lattice.json` federation, stateful `@export("bt_*")` ABI v2, offline & live Ollama SLM evals, benchmarks & CLI |
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
 ### Measured Benchmarks
 
-Measured on native Blood `0.0.24` (`blood build --opt 3` / `blood bench`):
+Measured on native Blood `0.0.24` (`blood build --opt 3 --lto full` / `blood bench`):
 
 #### 500-Tool Progressive Ablation (18 Realistic Scenarios)
 
 | Variant | Avg `\|S\|` | Simp / Cmp | Tok/Turn | Recall | Prec | F1 | Prereq | Trap | 4K / 8K / 128K | Entropy | KV% | Lat (µs) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1. DumpAll (Too Many) | 500.0 | 500.0 / 500.0 | 112,587 | 100.0% | 0.5% | 0.9% | 100.0% | 100.0% | 0 / 0 / 0% | 6.01 | 100.0% | 147 |
-| 2. Minimal3 (Too Low) | 3.0 | 3.0 / 3.0 | 547 | 12.2% | 7.4% | 8.6% | 0.0% | 10.5% | 0 / 5.6 / 5.6% | 1.00 | 100.0% | 126 |
-| 3. NaiveTopK (`k=10`, flat BM25) | 10.0 | 10.0 / 10.0 | 1,686 | 94.4% | 21.7% | 33.4% | 66.7% | 39.5% | 0 / 0 / 88.9% | 1.28 | 5.6% | 32 |
-| 4. Hybrid-TDWA-TopK (`k=8`) | 8.0 | 8.0 / 8.0 | 1,318 | 94.4% | 27.1% | 39.6% | 66.7% | 10.5% | 0 / 0 / 88.9% | 1.36 | 5.6% | 125 |
-| 5. +LogicLattice (`k=8` + Chaining) | 8.0 | 8.0 / 8.0 | 1,273 | 100.0% | 29.2% | 42.7% | 100.0% | 5.3% | 0 / 0 / 100.0% | 1.33 | 5.6% | 231 |
-| 6. +Goldilocks (Verbose JSON) | 2.3 | 1.0 / 4.3 | 377 | 100.0% | 100.0% | 100.0% | 100.0% | 0.0% | 72.2 / 100 / 100% | 0.57 | 5.6% | 535 |
-| **7. ToolLattice-Full (TSCG+Cache)** | **2.3** | **1.0 / 4.3** | **159** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **0.0%** | **100 / 100 / 100%** | **0.57** | **100.0%** | **532** |
+| 1. DumpAll (Too Many) | 500.0 | 500.0 / 500.0 | 112,587 | 100.0% | 0.5% | 0.9% | 100.0% | 100.0% | 0 / 0 / 0% | 6.01 | 100.0% | 92 |
+| 2. Minimal3 (Too Low) | 3.0 | 3.0 / 3.0 | 547 | 12.2% | 7.4% | 8.6% | 0.0% | 10.5% | 0 / 5.6 / 5.6% | 1.00 | 100.0% | 68 |
+| 3. NaiveTopK (`k=10`, flat BM25) | 10.0 | 10.0 / 10.0 | 1,686 | 94.4% | 21.7% | 33.4% | 66.7% | 39.5% | 0 / 0 / 88.9% | 1.28 | 5.6% | 26 |
+| 4. Hybrid-TDWA-TopK (`k=8`) | 8.0 | 8.0 / 8.0 | 1,318 | 94.4% | 27.1% | 39.6% | 66.7% | 10.5% | 0 / 0 / 88.9% | 1.36 | 5.6% | 69 |
+| 5. +LogicLattice (`k=8` + Chaining) | 8.0 | 8.0 / 8.0 | 1,273 | 100.0% | 29.2% | 42.7% | 100.0% | 5.3% | 0 / 0 / 100.0% | 1.33 | 5.6% | 137 |
+| 6. +Goldilocks (Verbose JSON) | 2.3 | 1.0 / 4.3 | 377 | 100.0% | 100.0% | 100.0% | 100.0% | 0.0% | 72.2 / 100 / 100% | 0.57 | 5.6% | 290 |
+| **7. ToolLattice-Full (TSCG+Cache)** | **2.3** | **1.0 / 4.3** | **159** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **0.0%** | **100 / 100 / 100%** | **0.57** | **100.0%** | **332** |
 
 #### Multi-Scale Stress Sweep (`60 → 2,500` Tools)
 
 | Catalog Size | Index Build (ms) | P50 Select (µs) | P99 Select (µs) | Avg `\|S\|` | DumpAll Tok | Lattice Tok | Saved |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 60 | 0.87 | 231 | 470 | 2.33 | 10,208 | 159 | 98.44% |
-| 200 | 2.90 | 323 | 692 | 2.33 | 42,541 | 159 | 99.63% |
-| 500 | 7.15 | 477 | 1,224 | 2.33 | 112,587 | 159 | 99.86% |
-| 2,500 | 38.94 | 1,629 | 7,270 | 2.33 | 582,237 | 158 | 99.97% |
+| 60 | 0.71 | **172** | 351 | 2.33 | 10,208 | 159 | 98.44% |
+| 200 | 2.12 | **208** | 595 | 2.33 | 42,541 | 159 | 99.63% |
+| 500 | 5.60 | **244** | 747 | 2.33 | 112,587 | 159 | 99.86% |
+| **2,500** | **34.35** | **513** | **1,853** | **2.33** | **582,237** | **158** | **99.97%** |
+
+#### 500-Tool Zero-Lexical-Overlap Paraphrase Suite (`eval-embedders`)
+
+| Embedder | Orig-18 F1 | Para-10 Recall | Para-10 Prec | Para-10 F1 | Para-10 Trap | P50 Lat (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `SubwordHash (128-D)` | 100.00% | 77.50% | 72.50% | 74.17% | 0.00% | 788.92 |
+| **`SemanticConcept (256-D)`** | **98.10%** | **92.50%** | **95.00%** | **93.33%** | **0.00%** | **601.64** |
 
 #### Native `blood bench` Statistical Microbenchmarks (`-O3`)
 
 | Benchmark | Median | P95 | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `bench_plan_turn_500` (500-tool full Goldilocks turn plan) | **333.1 µs** | 447.8 µs | 5.3 MiB |
-| `bench_index_build_500` (500-tool hybrid BM25+ + TDWA build) | **7.34 ms** | 8.41 ms | 5.5 MiB |
-| `bench_mcp_guard_scan` (3-stage zero-trust manifest scan) | **938 ns** | 1.33 µs | 2.4 MiB |
-| `bench_sha256_etdi` (FIPS 180-4 SHA-256 manifest pin) | **940 ns** | 1.03 µs | 2.2 MiB |
+| `bench_plan_turn_500` (500-tool full Goldilocks turn plan) | **167.1 µs** | 170.5 µs | 5.6 MiB |
+| `bench_index_build_500` (500-tool hybrid BM25+ + SIMD TDWA build) | **5.35 ms** | 5.75 ms | 5.7 MiB |
+| `bench_mcp_guard_scan` (3-stage zero-trust manifest scan) | **833.4 ns** | 855.1 ns | 2.4 MiB |
+| `bench_sha256_etdi` (FIPS 180-4 SHA-256 manifest pin) | **715.8 ns** | 724.7 ns | 2.3 MiB |
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -177,7 +184,7 @@ Follow these steps to build, test, and run **bloodytools** locally with zero ext
    git clone https://github.com/aswin402/bloodytools.git
    cd bloodytools
    ```
-2. Bind the checkout to the Blood store and run all 40 tests
+2. Bind the checkout to the Blood store and run all 42 tests
    ```sh
    blood load .
    blood test
@@ -186,9 +193,9 @@ Follow these steps to build, test, and run **bloodytools** locally with zero ext
    ```sh
    blood check && blood lint
    ```
-4. Build the optimized release binary (`2.1 MB`)
+4. Build the LTO-optimized release binary (`2.3 MB`)
    ```sh
-   blood build --opt 3 -o bloodytools
+   blood build --opt 3 --lto full -o bloodytools
    ```
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
@@ -209,8 +216,13 @@ Follow these steps to build, test, and run **bloodytools** locally with zero ext
 ./bloodytools inspect 500
 ./bloodytools demo
 
-# Run all 11 reproducible subsystem evaluation suites
+# Run all 11 reproducible offline/loopback subsystem evaluation suites
 ./bloodytools eval-all
+
+# Run live local Ollama SLM evaluations (optional, requires local Ollama server)
+./bloodytools eval-live qwen2.5:1.5b 127.0.0.1:11434 all
+./bloodytools eval-workspace qwen2.5:1.5b 127.0.0.1:11434
+./bloodytools eval-live-paraphrase qwen2.5:1.5b 127.0.0.1:11434
 
 # Run native statistical microbenchmarks (-O3)
 blood bench
@@ -243,20 +255,23 @@ curl -s -X POST http://127.0.0.1:8787/v1/plan \
 ### C11 Shared Library & WebAssembly
 
 ```sh
-# Build 739 KB C11 shared library + auto-generated include/bloodytools.h
-blood build --emit cdylib --emit-header include/bloodytools.h -o libbloodytools.so
+# Build 871 KB stateful C11 shared library + auto-generated include/bloodytools.h
+blood build --emit cdylib --emit-header include/bloodytools.h --opt 3 --lto full -o libbloodytools.so
 
-# Build 474 KB standalone WebAssembly module (wasm32-unknown-unknown)
-blood build --emit cdylib --target wasm32-unknown-unknown --opt z -o bloodytools.wasm
+# Build 525.4 KB raw (211.6 KB gzipped) freestanding WebAssembly module (0 imports)
+blood build --emit cdylib --target wasm32-unknown-unknown --opt z --lto full -o bloodytools.wasm
+
+# Run live zero-dependency cross-runtime integration demos
+python3 examples/python_ffi_demo.py   # C11 ctypes -> libbloodytools.so (0.252 ms paraphrase plan)
+node examples/wasm_edge_demo.mjs      # Pure WebAssembly.instantiate in Node.js
+bun examples/wasm_edge_demo.mjs       # Pure WebAssembly.instantiate in Bun (2.69 ms cold plan)
 ```
 
-Exported C11 / WASM symbols declared in [`include/bloodytools.h`](include/bloodytools.h):
-* `bt_version()`
-* `bt_sha256_hex(input, out_buf)`
-* `bt_scan_manifest(name, desc, out_buf)`
-* `bt_compile_tool_json(mcp_tool_json, out_buf)`
-* `bt_parse_model_calls(model_output, out_buf)`
-* `bt_plan_catalog_json(query, catalog_size, out_buf)`
+Exported stateful ABI v2 symbols declared in [`include/bloodytools.h`](include/bloodytools.h) (generation-tagged `u64` handles via `std.hot` — double-free/UAF safely returns `-6`):
+* **Engine lifecycle:** `bt_version()`, `bt_engine_new(config_json)`, `bt_engine_free(handle)`
+* **Zero-trust ingestion & skills:** `bt_engine_register_tool_json`, `bt_engine_register_skill_md`, `bt_engine_hydrate_skill_json`
+* **Planning, online learning & audit:** `bt_engine_plan_turn_json`, `bt_engine_record_feedback_json`, `bt_engine_export_state_json`, `bt_engine_import_state_json`, `bt_engine_audit_summary_json`
+* **Stateless helpers:** `bt_sha256_hex`, `bt_scan_manifest`, `bt_compile_tool_json`, `bt_parse_model_calls`
 
 _For detailed release notes and architecture changes, see [`CHANGELOG.md`](CHANGELOG.md)._
 
@@ -266,9 +281,9 @@ _For detailed release notes and architecture changes, see [`CHANGELOG.md`](CHANG
 ## Roadmap
 
 - [x] **v0.0.1** — Full zero-dependency native Blood rebuild (all 6 engine layers, linear `OneShotApproval`, `shareable service` parallel scheduler, live MCP `2025-03-26` + UTCP transports, standalone router daemon, federation, C11 `cdylib`, and `wasm32` target)
-- [ ] **v0.0.2** — SIMD-accelerated (`std.simd`) 256-D cosine similarity & batch scoring + arena-scoped zero-allocation planning hot path (`@budget(max_heap_allocs: 0)`)
-- [ ] **v0.0.3** — Multi-threaded async TCP accept loop (`std.sys.Poll` / `io_uring`) + persistent `bsqlite` learned-state & audit ledger backend
-- [ ] **v0.0.4** — Live SLM/LLM head-to-head Ollama evaluation harness (`eval-live`, `eval-workspace`, `eval-mcp-agent`) + interactive TUI inspector
+- [x] **v0.0.2** — SIMD `f32x8` contiguous slabs & zero-rebuild planning (`513 µs` P50 at 2,500 tools, `167.1 µs` median `plan_turn_500`), `93.33%` F1 500-tool paraphrase recall, stateful generation-tagged C11 & 0-import Edge WASM ABI v2 with live Python/Node/Bun demos, concurrent `PoolTasks` router + active background Markov prefetch + `SecureMap` headers, and live Ollama SLM eval harnesses (`eval-live`, `eval-workspace`, `eval-live-paraphrase`)
+- [ ] **v0.0.3** — Persistent `pkg/bsqlite` learned-state & hash-chained audit ledger backend + interactive `pkg/tui` live working-set inspector
+- [ ] **v0.0.4** — Native TLS (`pkg/http/tls`) upstream federation & HTTP/2 streaming MCP transport
 
 See the [open issues](https://github.com/aswin402/bloodytools/issues) for a full list of proposed features and known issues.
 
@@ -336,7 +351,7 @@ Project Link: [https://github.com/aswin402/bloodytools](https://github.com/aswin
 [Blood-badge]: https://img.shields.io/badge/Blood_Lang-0.0.24-B8231A?style=for-the-badge
 [MCP-badge]: https://img.shields.io/badge/MCP-2025--03--26-181412?style=for-the-badge
 [MCP-url]: https://modelcontextprotocol.io/
-[Wasm-badge]: https://img.shields.io/badge/WebAssembly-474_KB-654FF0?style=for-the-badge&logo=webassembly&logoColor=white
+[Wasm-badge]: https://img.shields.io/badge/WebAssembly-212_KB_gz-654FF0?style=for-the-badge&logo=webassembly&logoColor=white
 [Wasm-url]: https://webassembly.org/
 [C11-badge]: https://img.shields.io/badge/C11_ABI-libbloodytools.so-555555?style=for-the-badge&logo=c&logoColor=white
 [C11-url]: https://github.com/aswin402/bloodytools/blob/main/include/bloodytools.h

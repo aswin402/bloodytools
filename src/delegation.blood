@@ -191,7 +191,7 @@ pub fn ToolLattice.spawn_child(
 
     let child_engine = ToolLattice.new(parent.workspace_root).with_embedder(parent.embedder)
     child_engine.field_weights = parent.field_weights
-    child_engine.optimizer = parent.optimizer
+    child_engine.optimizer = parent.optimizer.clone()
     child_engine.compile_opts = parent.compile_opts
     child_engine.graph = parent.graph.clone()
     child_engine.aligner = parent.aligner.clone()
@@ -205,12 +205,10 @@ pub fn ToolLattice.spawn_child(
     let filtered_tools = parent.registry.filtered(effective_filter)
     for tool in move filtered_tools {
         if spec.read_only_world && !tool.annotations.read_only { continue }
-        let scope_ok = true
-        for req in tool.annotations.required_scopes {
-            if !scope_satisfied(child_scopes, req) {
-                scope_ok = false
-                break
-            }
+        let scope_ok = for req in tool.annotations.required_scopes {
+            if !scope_satisfied(child_scopes, req) { break false }
+        } else {
+            true
         }
         if !scope_ok { continue }
         let _ = try child_engine.registry.register(move tool)
@@ -263,7 +261,7 @@ pub fn ToolLattice.ingest_child_outcome(
 
     if merge_learning {
         for ev in outcome.delta_outcomes {
-            parent.graph.record_outcome(ev.prev_tool.clone(), ev.tool_id, ev.success)
+            parent.graph.record_outcome(ev.prev_tool, ev.tool_id, ev.success)
             merged_graph_events += 1
         }
         if !outcome.delta_feedback.is_empty() {

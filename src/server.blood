@@ -14,6 +14,12 @@ pub const SERVER_VERSION: str = "0.0.8"
 const MAX_HEADER_BYTES: u64 = 65536
 const MAX_BODY_BYTES: u64 = 2_097_152
 
+pub struct PrefetchJob {
+    pub tool_id: str
+    pub args: Map<str, JsonValue>
+    pub expected_epoch: u64
+}
+
 pub struct RouterState {
     pub lattice: ToolLattice
     pub skills: SkillCatalog
@@ -21,6 +27,7 @@ pub struct RouterState {
     pub audit: AuditLog
     pub approvals: ApprovalStore
     pub prefetch: SpeculativePrefetchCache
+    pub pending_prefetch_jobs: Vec<PrefetchJob>
     pub telemetry: OtlpTraceCollector
     pub requests_served: u64
     pub quarantined_rejections: u64
@@ -39,6 +46,7 @@ pub fn RouterState.new(
         audit: AuditLog.new(),
         approvals: ApprovalStore.new(),
         prefetch: SpeculativePrefetchCache.default_cache(),
+        pending_prefetch_jobs: [],
         telemetry: OtlpTraceCollector.new("bloodytools-router"),
         requests_served: 0,
         quarantined_rejections: 0,
@@ -49,7 +57,7 @@ pub fn RouterState.new(
 pub struct ParsedHttpRequest {
     pub method: str
     pub path: str
-    pub headers: Map<str, str>
+    pub headers: std.SecureMap<str, str>
     pub body: str
 }
 
@@ -69,7 +77,8 @@ pub fn default_mock_dispatch(req: ToolCallRequest) -> Result<JsonValue, LatticeE
 }
 
 /// Reads a single HTTP/1.1 request from a connected socket.
-pub fn read_http_request(fd: std.os.Fd) -> Option<ParsedHttpRequest> needs { std.sys.Net } {
+/// Uses OS-keyed `std.SecureMap` (SipHash-1-3) for untrusted HTTP headers to prevent HashDoS.
+pub fn read_http_request(fd: std.os.Fd) -> Option<ParsedHttpRequest> needs { std.sys.Net, std.sys.Random } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
     let header_end: u64 = 0
 
@@ -101,7 +110,10 @@ pub fn read_http_request(fd: std.os.Fd) -> Option<ParsedHttpRequest> needs { std
         .None => raw_target,
     }
 
-    let headers: Map<str, str> = Map.new()
+    let headers: std.SecureMap<str, str> = match try std.SecureMap.new<str, str>() {
+        .Ok(m) => m,
+        .Err(_) => return .None,
+    }
     for li in 1u64..lines.len() {
         let line = lines[li]
         if (try line.find(":")).ok() is .Some(cpos) {
@@ -195,7 +207,7 @@ pub fn route_http_request(
     mut state: RouterState,
     req: ParsedHttpRequest,
     dispatch: ToolCallRequest -> Result<JsonValue, LatticeError>,
-) -> HttpReply needs { std.sys.Net, std.sys.Process } {
+) -> HttpReply needs { std.sys.Net } {
     if req.method == "OPTIONS" {
         return HttpReply {
             status: 204u16,
@@ -318,12 +330,195 @@ pub fn route_http_request(
     }
 }
 
+priv fn drain_pending_prefetch_jobs(mut state: RouterState) -> Vec<PrefetchJob> {
+    let out: Vec<PrefetchJob> = []
+    while (try state.pending_prefetch_jobs.pop()).ok() is .Some(job) {
+        out.push(move job)
+    }
+    out
+}
+
+priv fn handle_connection_shared(
+    move conn: std.os.Fd,
+    shared: view std.sync.Shared<std.sync.Mutex<RouterState>>,
+    pf_sink: std.sync.Sink<PrefetchJob>,
+) needs { std.sys.Net, std.sys.Random } {
+    // Parse HTTP headers & body OUTSIDE the mutex so slow clients never stall other workers.
+    if read_http_request(conn) is .Some(req) {
+        let (reply, jobs): (HttpReply, Vec<PrefetchJob>) = std.sync.Shared.with_mutex(shared) { mut st =>
+            let rep = route_http_request(mut st, req, { r => default_mock_dispatch(r) })
+            let pending = drain_pending_prefetch_jobs(mut st)
+            (move rep, move pending)
+        }
+        // Dispatch background Markov speculative prefetch jobs non-blockingly!
+        for job in move jobs {
+            let _ = pf_sink.try_send(move job)
+        }
+        // Write HTTP reply OUTSIDE the mutex so socket I/O never blocks concurrent turns.
+        write_http_reply(conn, reply)
+    }
+    let _ = try std.sys.Net.close(move conn)
+}
+
+priv fn run_prefetch_worker(
+    move rx: std.sync.Receiver<PrefetchJob>,
+    move shared: std.sync.Shared<std.sync.Mutex<RouterState>>,
+    move done_notify: std.sync.Sink<str>,
+) {
+    defer std.sync.Receiver.release(move rx)
+    defer std.sync.Shared.release_mutex(move shared)
+    defer std.sync.Sink.release(move done_notify)
+    while (try rx.recv()).ok() is .Some(job) {
+        let t0 = std.perf.now_ns()
+        let req = ToolCallRequest {
+            call_id: "prefetch",
+            tool_id: job.tool_id.clone(),
+            args: job.args.clone(),
+        }
+        if default_mock_dispatch(req) is .Ok(val) {
+            let elapsed_ns = std.perf.now_ns() - t0
+            let exec_ms = std.f64.max(elapsed_ns.to_f64() / 1_000_000.0, 0.1)
+            let stored = std.sync.Shared.with_mutex(shared) { mut st =>
+                st.prefetch.store_if_current(
+                    job.tool_id,
+                    job.args,
+                    job.expected_epoch,
+                    move val,
+                    exec_ms,
+                )
+            }
+            if stored {
+                let _ = done_notify.try_send(job.tool_id.clone())
+            }
+        }
+    }
+}
+
+priv fn run_http_worker(
+    move rx: std.sync.Receiver<std.os.Fd>,
+    move shared: std.sync.Shared<std.sync.Mutex<RouterState>>,
+    move pf_sink: std.sync.Sink<PrefetchJob>,
+) needs { std.sys.Net, std.sys.Random } {
+    defer std.sync.Receiver.release(move rx)
+    defer std.sync.Shared.release_mutex(move shared)
+    defer std.sync.Sink.release(move pf_sink)
+    while (try rx.recv()).ok() is .Some(conn) {
+        handle_connection_shared(move conn, shared, pf_sink)
+    }
+}
+
+/// Concurrent bounded-worker TCP server with `Shared<Mutex<RouterState>>` and active
+/// background Markov speculative prefetching. Serves `max_requests` connections (or forever if `0`).
+pub fn serve_concurrent_requests(
+    move listener: std.os.Fd,
+    move state: RouterState,
+    max_requests: u64,
+    worker_count: u64,
+) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+    let dummy_ch: std.sync.Channel<str> = std.sync.Channel.new(1u64)
+    defer std.sync.Channel.release(move dummy_ch)
+    std.sync.Channel.close(dummy_ch)
+    let dummy_sink = dummy_ch.sink()
+    defer std.sync.Sink.release(move dummy_sink)
+    serve_concurrent_requests_notified(move listener, move state, max_requests, worker_count, dummy_sink)
+}
+
+/// Same as `serve_concurrent_requests`, signaling `prefetch_notify` whenever a
+/// background Markov speculative prefetch stores a fresh cache entry.
+pub fn serve_concurrent_requests_notified(
+    move listener: std.os.Fd,
+    move state: RouterState,
+    max_requests: u64,
+    worker_count: u64,
+    prefetch_notify: std.sync.Sink<str>,
+) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+    let n_workers = std.num.clamp(worker_count, 2u64, 16u64)
+    let shared = std.sync.Shared.new_mutex(move state)
+    defer std.sync.Shared.release_mutex(move shared)
+
+    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64u64)
+    defer std.sync.Channel.close_drain(move conn_ch) { move fd =>
+        let _ = try std.sys.Net.close(move fd)
+    }
+    let pf_ch: std.sync.Channel<PrefetchJob> = std.sync.Channel.new(64u64)
+    defer std.sync.Channel.release(move pf_ch)
+
+    let conn_sink = conn_ch.sink()
+    defer std.sync.Sink.release(move conn_sink)
+    let pf_sink = pf_ch.sink()
+    defer std.sync.Sink.release(move pf_sink)
+
+    conn_ch.with_receiver { conn_rx =>
+        pf_ch.with_receiver { pf_rx =>
+            scope {
+                let http_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                for _ in 0u64..n_workers {
+                    http_tasks.push_linear(fork {
+                        let wrx = conn_rx.share()
+                        let wsh = std.sync.Shared.share(shared)
+                        let wpfs = std.sync.Sink.share(pf_sink)
+                        run_http_worker(move wrx, move wsh, move wpfs)
+                    })
+                }
+
+                let pf_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                for _ in 0u64..2u64 {
+                    pf_tasks.push_linear(fork {
+                        let prx = pf_rx.share()
+                        let psh = std.sync.Shared.share(shared)
+                        let pnot = std.sync.Sink.share(prefetch_notify)
+                        run_prefetch_worker(move prx, move psh, move pnot)
+                    })
+                }
+
+                let served: u64 = 0
+                let errs: u64 = 0
+                loop {
+                    if max_requests > 0u64 && served >= max_requests { break }
+                    let conn = match try std.sys.Net.accept(listener) {
+                        .Ok(c) => { errs = 0; c },
+                        .Err(_) => {
+                            errs += 1
+                            if max_requests > 0u64 || errs > 100u64 { break }
+                            continue
+                        },
+                    }
+                    served += 1
+                    match conn_sink.send(move conn) {
+                        .Ok(_) => (),
+                        .Err(.Closed { item }) => {
+                            let _ = try std.sys.Net.close(move item)
+                            break
+                        },
+                        .Err(.Full { item }) => {
+                            let _ = try std.sys.Net.close(move item)
+                        },
+                    }
+                }
+
+                // Graceful two-phase drain:
+                // 1) Close connection channel and wait for all HTTP workers to finish
+                std.sync.Sink.close(conn_sink)
+                Vec.drain_with(move http_tasks) { move t =>
+                    std.tasks.Task.join_ok(move t)
+                }
+                // 2) Close prefetch channel and wait for background speculative reads to finish
+                std.sync.Sink.close(pf_sink)
+                Vec.drain_with(move pf_tasks) { move t =>
+                    std.tasks.Task.join_ok(move t)
+                }
+            }
+        }
+    }
+    let _ = try std.sys.Net.close(move listener)
+}
+
 /// Deterministic loopback helper serving exactly `max_requests` connections then closing `listener`.
 pub fn serve_n_requests(
     move listener: std.os.Fd,
     mut state: RouterState,
     max_requests: u64,
-) needs { std.sys.Net, std.sys.Process } {
+) needs { std.sys.Net, std.sys.Random } {
     for _ in 0u64..max_requests {
         let .Some(conn) = (try std.sys.Net.accept(listener)).ok() else { break }
         if read_http_request(conn) is .Some(req) {
@@ -335,11 +530,11 @@ pub fn serve_n_requests(
     let _ = try std.sys.Net.close(move listener)
 }
 
-/// Runs `bloodytools serve` in the foreground on `bind_addr`.
+/// Runs `bloodytools serve` concurrently across `PoolTasks` workers with active Markov prefetching.
 pub fn serve_forever(
     bind_addr: str,
-    mut state: RouterState,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Process } fails { LatticeError } {
+    move state: RouterState,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { LatticeError } {
     let addr = parse_socket_addr_loose(bind_addr)?
     let listener = match try std.sys.Net.listen(addr, std.sys.ListenOptions {}) {
         .Ok(fd) => fd,
@@ -348,26 +543,11 @@ pub fn serve_forever(
     let port = (try std.sys.Net.local_port(listener)).ok() ?? addr.port()
     let approved = state.lattice.registry.approved_ids().len()
     let skills = state.skills.approved_count()
-    let banner = "bloodytools v${SERVER_VERSION} MCP+HTTP Router listening on http://127.0.0.1:${port}\n  MCP Streamable HTTP : POST http://127.0.0.1:${port}/mcp (protocol ${MCP_PROTOCOL_VERSION})\n  REST Control-Plane  : GET  http://127.0.0.1:${port}/health | POST /v1/{plan,call,tools/register,skills/hydrate,feedback,state}\n  Loaded              : ${approved} approved tools | ${skills} verified SKILL.md playbooks\n"
+    let workers = std.num.clamp(std.tasks.Tasks.width(), 2u64, 16u64)
+    let banner = "bloodytools v${SERVER_VERSION} Concurrent MCP+HTTP Router (${workers} HTTP workers + 2 Markov prefetch workers) listening on http://127.0.0.1:${port}\n  MCP Streamable HTTP : POST http://127.0.0.1:${port}/mcp (protocol ${MCP_PROTOCOL_VERSION})\n  REST Control-Plane  : GET  http://127.0.0.1:${port}/health | POST /v1/{plan,call,tools/register,skills/hydrate,feedback,state}\n  Loaded              : ${approved} approved tools | ${skills} verified SKILL.md playbooks\n"
     let _ = try std.sys.Stdio.write_out(banner)
 
-    let errs: u64 = 0
-    loop {
-        let conn = match try std.sys.Net.accept(listener) {
-            .Ok(c) => { errs = 0; c },
-            .Err(_) => {
-                errs += 1
-                if errs > 100u64 { break }
-                continue
-            },
-        }
-        if read_http_request(conn) is .Some(req) {
-            let reply = route_http_request(mut state, req, { r => default_mock_dispatch(r) })
-            write_http_reply(conn, reply)
-        }
-        let _ = try std.sys.Net.close(move conn)
-    }
-    let _ = try std.sys.Net.close(move listener)
+    serve_concurrent_requests(move listener, move state, 0u64, workers)
 }
 
 pub fn build_health_json(state: RouterState) -> JsonValue {
@@ -534,7 +714,7 @@ priv fn handle_rest_call(
     mut state: RouterState,
     body: str,
     dispatch: ToolCallRequest -> Result<JsonValue, LatticeError>,
-) -> HttpReply needs { std.sys.Net, std.sys.Process } {
+) -> HttpReply {
     let parsed = match try parse_json(body) {
         .Ok(v) => v,
         .Err(e) => return HttpReply { status: 400u16, reason: "Bad Request", extra_headers: [], body: json_error(e.message()) },
@@ -577,7 +757,7 @@ priv fn execute_call_dispatch(
     mut state: RouterState,
     obj: Map<str, JsonValue>,
     dispatch: ToolCallRequest -> Result<JsonValue, LatticeError>,
-) -> CallDispatchResult needs { std.sys.Net, std.sys.Process } fails { LatticeError } {
+) -> CallDispatchResult fails { LatticeError } {
     let t0 = std.perf.now_ns()
     let tool_id: str = if obj.get_view_str("tool_id") is .Some(v) && v.as_str() is .Some(s) {
         s.clone()
@@ -645,6 +825,7 @@ priv fn execute_call_dispatch(
             CallDispatchResult.ApprovalRequired(JsonValue.Object(move out))
         },
         .Ready(prepared) => {
+            let executed_args = prepared.request.args.clone()
             let was_hit = false
             let exec_res: Result<JsonValue, LatticeError> = if prepared.read_only {
                 match state.prefetch.take_if_fresh(prepared.request.tool_id, prepared.request.args) {
@@ -676,6 +857,7 @@ priv fn execute_call_dispatch(
                     if !read_only {
                         state.prefetch.on_write_mutation()
                     }
+                    let queued_prefetch = queue_markov_prefetch_candidates(mut state, exec_id, executed_args)
                     if approval_receipt is .Some(rcpt) {
                         state.audit.record(AuditEventKind.ApprovalConsumed {
                             ticket_id: rcpt.ticket_id,
@@ -699,12 +881,59 @@ priv fn execute_call_dispatch(
                     out.insert("tool_id", JsonValue.Str(move exec_id))
                     out.insert("result", move value)
                     out.insert("prefetch_hit", JsonValue.Bool(was_hit))
+                    out.insert("prefetched_queued", JsonValue.Int(queued_prefetch.to_i64()))
                     out.insert("world_predicates", JsonValue.Array(move preds))
                     CallDispatchResult.Completed(JsonValue.Object(move out))
                 },
             }
         },
     }
+}
+
+priv fn queue_markov_prefetch_candidates(
+    mut state: RouterState,
+    prev_tool_id: str,
+    executed_args: Map<str, JsonValue>,
+) -> u64 {
+    let cands = state.prefetch.predict_candidates(
+        prev_tool_id,
+        state.lattice.graph,
+        state.lattice.registry,
+        2u64,
+    )
+    let queued: u64 = 0
+    let epoch = state.prefetch.write_epoch()
+    for pair in cands {
+        let cand_id = pair.0
+        let .Some(desc_v) = state.lattice.registry.get_view(cand_id) else { continue }
+        let desc = desc_v.to_owned()
+
+        // Carry forward shared grounded parameter values; skip if any required param is ungrounded.
+        let spec_args: Map<str, JsonValue> = Map.new()
+        let grounded = for p in desc.params {
+            if executed_args.get_cloned_str(p.name) is .Some(v) {
+                spec_args.insert(p.name.clone(), move v)
+            } else if p.required {
+                break false
+            }
+        } else {
+            true
+        }
+        if !grounded { continue }
+
+        if is_speculatively_safe(desc, spec_args, state.lattice.graph, state.lattice.policy).is_some() {
+            state.prefetch.record_rejected_unsafe()
+            continue
+        }
+
+        state.pending_prefetch_jobs.push(PrefetchJob {
+            tool_id: cand_id.clone(),
+            args: move spec_args,
+            expected_epoch: epoch,
+        })
+        queued += 1
+    }
+    queued
 }
 
 priv fn handle_rest_approve(mut state: RouterState, body: str) -> HttpReply {
@@ -829,7 +1058,7 @@ priv fn handle_mcp_rpc(
     body: str,
     existing_sid: Option<str>,
     dispatch: ToolCallRequest -> Result<JsonValue, LatticeError>,
-) -> HttpReply needs { std.sys.Net, std.sys.Process } {
+) -> HttpReply {
     let sid: str = match existing_sid {
         .Some(s) if !s.is_empty() => s.clone(),
         _ => {
@@ -1103,6 +1332,102 @@ test "router serves MCP Streamable HTTP 4-tool bridge and REST control plane ove
             let hyd = http_request("POST", "${base_url}/v1/skills/hydrate", [], .Some("{\"skill\":\"rust_audit\",\"section\":\"rules\"}"), 5u64)?
             assert hyd.status_code == 200u16
             assert hyd.body.contains("Zero `.unwrap()`")
+
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
+}
+
+test "concurrent router handles parallel clients and active background Markov prefetch hits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.release(move port_ch)
+        let port_sink = port_ch.sink()
+        defer std.sync.Sink.release(move port_sink)
+
+        let pf_done_ch: std.sync.Channel<str> = std.sync.Channel.new(4u64)
+        defer std.sync.Channel.release(move pf_done_ch)
+        let pf_done_sink = pf_done_ch.sink()
+        defer std.sync.Sink.release(move pf_done_sink)
+
+        scope {
+            let srv = fork {
+                let s_sink = std.sync.Sink.share(port_sink)
+                let p_sink = std.sync.Sink.share(pf_done_sink)
+                let lat = ToolLattice.new("/workspace")
+                let grep_tool = ToolDescriptor.new(
+                    "code", "grep", "1.0.0", "Search source files by pattern",
+                    [ParamSpec.required_param("path", ParamType.Path { absolute_only: true }, "Path")],
+                    "Matches", ToolAnnotations.read_only_local(), ToolSource.Native,
+                )
+                let read_tool = ToolDescriptor.new(
+                    "fs", "read_file", "1.0.0", "Read a local workspace file",
+                    [ParamSpec.required_param("path", ParamType.Path { absolute_only: true }, "Path")],
+                    "Text", ToolAnnotations.read_only_local(), ToolSource.Native,
+                )
+                let _ = try lat.register_tool(move grep_tool)
+                let _ = try lat.register_tool(move read_tool)
+                // Train Markov prior: `code.grep -> fs.read_file`
+                for _ in 0u64..6u64 {
+                    lat.graph.record_outcome(.Some("code.grep"), "fs.read_file", true)
+                }
+
+                let state = RouterState.new(move lat, SkillCatalog.new(), WorldState.new())
+                if (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})).ok() is .Some(listener) {
+                    let p = (try std.sys.Net.local_port(listener)).ok() ?? 0u16
+                    let _ = s_sink.send(p)
+                    std.sync.Sink.release(move s_sink)
+                    // 6 concurrent health requests + 1 grep + 1 prefetched read + 1 stats = 9 requests
+                    serve_concurrent_requests_notified(move listener, move state, 9u64, 4u64, p_sink)
+                    std.sync.Sink.release(move p_sink)
+                } else {
+                    let _ = s_sink.send(0u16)
+                    std.sync.Sink.release(move s_sink)
+                    std.sync.Sink.release(move p_sink)
+                }
+            }
+            errdefer std.tasks.Task.cancel(move srv)
+
+            let port = port_ch.recv()?
+            assert port > 0u16
+            let base_url = "http://127.0.0.1:${port}"
+
+            // 1. Fire 6 parallel concurrent clients simultaneously!
+            let client_tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0u64..6u64 {
+                client_tasks.push_linear(fork {
+                    match try http_request("GET", "http://127.0.0.1:${port}/health", [], .None, 5u64) {
+                        .Ok(resp) => resp.status_code == 200u16 && resp.body.contains("\"status\":\"ok\""),
+                        .Err(_) => false,
+                    }
+                })
+            }
+            let all_ok = true
+            Vec.drain_with(move client_tasks) { move ct =>
+                if !std.tasks.Task.join_ok(move ct) { all_ok = false }
+            }
+            assert all_ok
+
+            // 2. Call `code.grep` -> triggers background Markov prefetch of `fs.read_file`!
+            let grep_body = "{\"tool_id\":\"code.grep\",\"args\":{\"path\":\"/workspace/src/main.blood\"}}"
+            let r_grep = http_request("POST", "${base_url}/v1/call", [], .Some(move grep_body), 5u64)?
+            assert r_grep.status_code == 200u16
+            assert r_grep.body.contains("\"prefetched_queued\":1")
+
+            // Deterministic event wait (zero sleep!): wait for background prefetch worker to store entry
+            let prefetched_id = pf_done_ch.recv()?
+            assert prefetched_id == "fs.read_file"
+
+            // 3. Call `fs.read_file` with same grounded path -> MUST hit speculative prefetch cache!
+            let read_body = "{\"tool_id\":\"fs.read_file\",\"args\":{\"path\":\"/workspace/src/main.blood\"}}"
+            let r_read = http_request("POST", "${base_url}/v1/call", [], .Some(move read_body), 5u64)?
+            assert r_read.status_code == 200u16
+            assert r_read.body.contains("\"prefetch_hit\":true")
+
+            let stats = http_request("GET", "${base_url}/v1/prefetch/stats", [], .None, 5u64)?
+            assert stats.status_code == 200u16
+            assert stats.body.contains("\"hits\":1")
+            assert stats.body.contains("\"prefetched\":1")
 
             std.tasks.Task.join_ok(move srv)
         }

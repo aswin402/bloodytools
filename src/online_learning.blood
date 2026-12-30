@@ -413,15 +413,30 @@ pub fn OnlineToolAligner.from_json_value(val: JsonValue) -> OnlineToolAligner fa
 priv fn OnlineToolAligner.weighted_cosine(a: OnlineToolAligner, x: [f64], y: [f64]) -> f64 {
     let lim = std.num.min(x.len(), std.num.min(y.len(), a.metric_weights.len()))
     if lim == 0 { return 0.0 }
-    let dot: f64 = 0.0
-    let na: f64 = 0.0
-    let nb: f64 = 0.0
-    for i in 0u64..lim {
-        let w = a.metric_weights[i]
-        let wx = w * x[i]
+    let w_slice: [f64] = a.metric_weights.view_of()
+    let vdot = std.simd.f64x4.splat(0.0)
+    let vna = std.simd.f64x4.splat(0.0)
+    let vnb = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0
+    while i + 4u64 <= lim {
+        let vw = std.simd.f64x4.load_slice(w_slice, i)
+        let vx = std.simd.f64x4.load_slice(x, i)
+        let vy = std.simd.f64x4.load_slice(y, i)
+        let vwx = std.simd.f64x4.mul(vw, vx)
+        vdot = std.simd.f64x4.fma(vwx, vy, vdot)
+        vna = std.simd.f64x4.fma(vwx, vwx, vna)
+        vnb = std.simd.f64x4.fma(vy, vy, vnb)
+        i += 4u64
+    }
+    let dot: f64 = std.simd.f64x4.reduce_add(vdot)
+    let na: f64 = std.simd.f64x4.reduce_add(vna)
+    let nb: f64 = std.simd.f64x4.reduce_add(vnb)
+    while i < lim {
+        let wx = w_slice[i] * x[i]
         dot += wx * y[i]
         na += wx * wx
         nb += y[i] * y[i]
+        i += 1u64
     }
     if na <= 1e-12 || nb <= 1e-12 {
         0.0

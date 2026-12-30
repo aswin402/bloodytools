@@ -201,13 +201,11 @@ pub fn fnv1a_64_salted(salt: u8, bytes: [u8]) -> u64 {
 /// Fast ASCII lowercase conversion preserving non-ASCII UTF-8 bytes intact.
 pub fn to_ascii_lower(s: str) -> str {
     let bytes: [u8] = s
-    let has_upper = false
-    for i in 0u64..bytes.len() {
+    let has_upper = for i in 0u64..bytes.len() {
         let b: u8 = bytes[i]
-        if b >= 'A' && b <= 'Z' {
-            has_upper = true
-            break
-        }
+        if b >= 'A' && b <= 'Z' { break true }
+    } else {
+        false
     }
     if !has_upper {
         return s.clone()

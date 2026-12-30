@@ -3,7 +3,6 @@ namespace bloodytools
 // Layer 3b: Clause-Aware, Jevons-Invariant Goldilocks Submodular Working-Set Optimizer
 // + Dynamic Ready-Frontier Prerequisite Gating `F*(S*, W)`.
 
-@derive(Copy)
 pub struct GoldilocksConfig {
     pub beta_coverage: f64
     pub gamma_confusion: f64
@@ -116,12 +115,10 @@ pub fn WorkingSetPlan.ready_frontier(
             ready_tool_ids.push(sel.tool_id.clone())
             continue
         }
-        let is_ready = true
-        for p in desc.preconditions {
-            if !world.has(p) {
-                is_ready = false
-                break
-            }
+        let is_ready = for p in desc.preconditions {
+            if !world.has(p) { break false }
+        } else {
+            true
         }
         if !is_ready {
             locked_goal_ids.push(sel.tool_id.clone())
@@ -158,7 +155,6 @@ pub fn WorkingSetPlan.ready_frontier(
     }
 }
 
-@derive(Copy)
 pub struct GoldilocksOptimizer {
     pub config: GoldilocksConfig
     pub logic: LogicEngine
@@ -171,7 +167,7 @@ pub fn GoldilocksOptimizer.default_optimizer() -> GoldilocksOptimizer {
     }
 }
 
-pub fn GoldilocksOptimizer.new(config: GoldilocksConfig, logic: LogicEngine) -> GoldilocksOptimizer {
+pub fn GoldilocksOptimizer.new(move config: GoldilocksConfig, logic: LogicEngine) -> GoldilocksOptimizer {
     GoldilocksOptimizer { config, logic }
 }
 
@@ -237,9 +233,15 @@ pub fn GoldilocksOptimizer.select_with_aligner(
     aligner: Option<OnlineToolAligner>,
     use_verbose_tokens: bool,
 ) -> WorkingSetPlan {
-    let by_id: Map<str, u64> = Map.with_capacity(tools.len())
-    for i in 0u64..tools.len() {
-        by_id.insert(tools[i].id.clone(), i)
+    let indexed_fast = index.matches_slice(tools)
+    let by_id: Map<str, u64> = if indexed_fast {
+        Map.new()
+    } else {
+        let m: Map<str, u64> = Map.with_capacity(tools.len())
+        for i in 0u64..tools.len() {
+            m.insert(tools[i].id.clone(), i)
+        }
+        m
     }
 
     let clauses = extract_intent_clauses(query)
@@ -251,7 +253,7 @@ pub fn GoldilocksOptimizer.select_with_aligner(
     let funnel_set: Set<str> = Set.new()
 
     for item in top_scored {
-        if by_id.contains_str(item.tool_id) {
+        if lookup_tool_slot(item.tool_id, indexed_fast, index, by_id).is_some() {
             rel_map.insert(item.tool_id.clone(), item.final_score)
             if funnel_set.insert(item.tool_id.clone()) {
                 funnel_ids.push(item.tool_id.clone())
@@ -263,7 +265,7 @@ pub fn GoldilocksOptimizer.select_with_aligner(
         for clause in clauses {
             let c_top = index.score_top_candidates(clause, embedder, 4)
             for item in c_top {
-                if by_id.contains_str(item.tool_id) {
+                if lookup_tool_slot(item.tool_id, indexed_fast, index, by_id).is_some() {
                     let prev_r = rel_map.get_cloned_str(item.tool_id) ?? 0.0
                     let boosted = std.f64.max(prev_r, item.final_score * 0.78)
                     rel_map.insert(item.tool_id.clone(), boosted)
@@ -278,7 +280,7 @@ pub fn GoldilocksOptimizer.select_with_aligner(
     if prev_tool is .Some(prev) {
         let succs = graph.top_successors(prev, 4)
         for pair in succs {
-            if pair.1 >= 0.25 && by_id.contains_str(pair.0) && funnel_set.insert(pair.0.clone()) {
+            if pair.1 >= 0.25 && lookup_tool_slot(pair.0, indexed_fast, index, by_id).is_some() && funnel_set.insert(pair.0.clone()) {
                 if !rel_map.contains_str(pair.0) {
                     rel_map.insert(pair.0.clone(), 0.0)
                 }
@@ -297,7 +299,7 @@ pub fn GoldilocksOptimizer.select_with_aligner(
         let q_vec = embed_text(embedder, std.text.join(q_terms, " "))
         let aligned = al.top_aligned_candidates(q_terms.view_of(), q_vec.view_of(), 6)
         for pair in aligned {
-            if by_id.contains_str(pair.0) && funnel_set.insert(pair.0.clone()) {
+            if lookup_tool_slot(pair.0, indexed_fast, index, by_id).is_some() && funnel_set.insert(pair.0.clone()) {
                 if !rel_map.contains_str(pair.0) {
                     rel_map.insert(pair.0.clone(), 0.0)
                 }
@@ -318,8 +320,8 @@ pub fn GoldilocksOptimizer.select_with_aligner(
         }
     }
 
-    // Step 2: Lazy Horn-clause feasibility evaluation strictly over the Top-M funnel.
-    let feasibility_map = opt.logic.evaluate_targets(tools, funnel_ids.view_of(), world)
+    // Step 2: Zero-rebuild Lazy Horn-clause feasibility strictly over the Top-M funnel.
+    let feasibility_map = opt.logic.evaluate_targets_indexed(tools, funnel_ids.view_of(), world, index)
     let blocked_by_logic: u64 = 0
     let fvals: [Feasibility] = feasibility_map.values_view()
     for i in 0u64..fvals.len() {
@@ -332,19 +334,19 @@ pub fn GoldilocksOptimizer.select_with_aligner(
     let max_utility: f64 = 0.0
 
     for id in funnel_ids {
-        let feas = feasibility_map.get_cloned_str(id) ?? Feasibility.Ready
-        if !feas.is_feasible() { continue }
+        let .Some(feas_v) = feasibility_map.get_view_str(id) else { continue }
+        if !feas_v.is_feasible() { continue }
 
-        record_tool_costs(id, tools, by_id, index, use_verbose_tokens, mut token_costs, mut verbose_costs)
-        let prereqs = feas.prerequisites()
+        record_tool_costs_fast(id, tools, indexed_fast, index, by_id, use_verbose_tokens, mut token_costs, mut verbose_costs)
+        let prereqs = feas_v.prerequisites()
         for pre in prereqs {
-            record_tool_costs(pre, tools, by_id, index, use_verbose_tokens, mut token_costs, mut verbose_costs)
+            record_tool_costs_fast(pre, tools, indexed_fast, index, by_id, use_verbose_tokens, mut token_costs, mut verbose_costs)
         }
 
         let rel = rel_map.get_cloned_str(id) ?? 0.0
         let trans = graph.transition_prior(prev_tool, id)
         let health = graph.health_score(id)
-        let depth_factor = std.f64.pow(0.96, feas.depth().to_f64())
+        let depth_factor = std.f64.pow(0.96, feas_v.depth().to_f64())
         let hyst: f64 = if prev_working_set.contains(id) && rel >= opt.config.min_relevance_floor {
             opt.config.mu_hysteresis
         } else {
@@ -352,7 +354,7 @@ pub fn GoldilocksOptimizer.select_with_aligner(
         }
 
         // Loaded-Skill Idempotence: dampen already-loaded `skill.*` tools by 0.15x
-        let skill_loaded_factor: f64 = if by_id.get_cloned_str(id) is .Some(slot) {
+        let skill_loaded_factor: f64 = if lookup_tool_slot(id, indexed_fast, index, by_id) is .Some(slot) {
             let desc = tools[slot]
             if desc.r#namespace == "skill" && all_effects_loaded(desc, world) { 0.15 } else { 1.0 }
         } else {
@@ -364,20 +366,30 @@ pub fn GoldilocksOptimizer.select_with_aligner(
         base_utility.insert(id.clone(), u)
     }
 
-    // Playbook Prerequisite Dominance & Loaded Skills set
+    // Playbook Prerequisite Dominance & Loaded Skills set (O(|skills|), not O(N)!)
     let loaded_skills: Set<str> = Set.new()
     let subsumed_skill_prereqs: Set<str> = Set.new()
-    for i in 0u64..tools.len() {
-        let desc = tools[i]
-        if desc.r#namespace == "skill" && all_effects_loaded(desc, world) {
-            let _ = loaded_skills.insert(desc.id.clone())
+    if indexed_fast {
+        let sslots: [u64] = index.skill_slots_view()
+        for si in 0u64..sslots.len() {
+            let desc = tools[sslots[si]]
+            if all_effects_loaded(desc, world) {
+                let _ = loaded_skills.insert(desc.id.clone())
+            }
+        }
+    } else {
+        for i in 0u64..tools.len() {
+            let desc = tools[i]
+            if desc.r#namespace == "skill" && all_effects_loaded(desc, world) {
+                let _ = loaded_skills.insert(desc.id.clone())
+            }
         }
     }
 
     let u_keys: Vec<str> = base_utility.keys()
     for goal_id in u_keys {
         let u = base_utility.get_cloned_str(goal_id) ?? 0.0
-        let is_non_skill = if by_id.get_cloned_str(goal_id) is .Some(slot) {
+        let is_non_skill = if lookup_tool_slot(goal_id, indexed_fast, index, by_id) is .Some(slot) {
             tools[slot].r#namespace != "skill"
         } else {
             false
@@ -387,7 +399,7 @@ pub fn GoldilocksOptimizer.select_with_aligner(
                 let pres = feas.prerequisites()
                 if !pres.is_empty() && pres.len() < budget.max_tools {
                     for pre in pres {
-                        if by_id.get_cloned_str(pre) is .Some(pslot) && tools[pslot].r#namespace == "skill" {
+                        if lookup_tool_slot(pre, indexed_fast, index, by_id) is .Some(pslot) && tools[pslot].r#namespace == "skill" {
                             let _ = subsumed_skill_prereqs.insert(pre.clone())
                         }
                     }
@@ -546,7 +558,7 @@ pub fn GoldilocksOptimizer.select_with_aligner(
             }
 
             // Idle-Turn Skill Precision Guard
-            let is_skill_cand = if by_id.get_cloned_str(cand_id) is .Some(slot) {
+            let is_skill_cand = if lookup_tool_slot(cand_id, indexed_fast, index, by_id) is .Some(slot) {
                 tools[slot].r#namespace == "skill"
             } else {
                 false
@@ -808,17 +820,31 @@ priv fn all_effects_loaded(desc: ToolDescriptor, world: WorldState) -> bool {
     true
 }
 
-priv fn record_tool_costs(
+priv fn lookup_tool_slot(
+    id: str,
+    indexed_fast: bool,
+    index: HybridToolIndex,
+    by_id: Map<str, u64>,
+) -> Option<u64> {
+    if indexed_fast {
+        index.slot_of(id)
+    } else {
+        by_id.get_cloned_str(id)
+    }
+}
+
+priv fn record_tool_costs_fast(
     id: str,
     tools: [ToolDescriptor],
-    by_id: Map<str, u64>,
+    indexed_fast: bool,
     index: HybridToolIndex,
+    by_id: Map<str, u64>,
     use_verbose: bool,
     mut token_costs: Map<str, u64>,
     mut verbose_costs: Map<str, u64>,
 ) {
     if token_costs.contains_str(id) { return }
-    let .Some(slot) = by_id.get_cloned_str(id) else { return }
+    let .Some(slot) = lookup_tool_slot(id, indexed_fast, index, by_id) else { return }
     let desc = tools[slot]
     let vtok = index.verbose_tokens(id) ?? desc.verbose_json_tokens()
     let ctok = index.compact_tokens(id) ?? vtok

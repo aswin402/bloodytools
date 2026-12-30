@@ -5,6 +5,44 @@ All notable changes to **bloodytools** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.2] - 2026-12-30
+
+Major performance, concurrency, security, ABI, and live-evaluation release — pushing native Blood planning latency **3.18× faster at 2,500 tools** (**2.81× faster than the original Rust implementation**), adding stateful generation-tagged C11 & freestanding Edge WASM engine handles, a concurrent multi-client router with active background Markov speculative prefetching, and live local Ollama SLM evaluation harnesses.
+
+### ⚡ Performance & Hot-Path Engineering
+
+- **AVX2 / WASM SIMD128 `f32x8` Contiguous Embedding Slab (`src/index.blood`, `src/online_learning.blood`):**
+  - Replaced scattered per-tool heap vector walks with a contiguous `embedding_slab: Vec<f32>` scored via dual-FMA `std.simd.f32x8` / `std.simd.f64x4` lanes and zero-string-clone 24-byte `@derive(Copy) SlotScore` ranking.
+  - Switched posting-list and Horn-clause provider indexing to in-place `Map.push_entry`.
+- **Zero-Rebuild Per-Turn Planning (`src/goldilocks.blood`, `src/logic.blood`, `src/index.blood`):**
+  - Precomputed `effect_providers: Map<str, Vec<u64>>` and `skill_slots: Vec<u64>` at index build time so `GoldilocksOptimizer` and `LogicEngine.evaluate_targets_indexed` skip O(N) map rebuilds and skill scans per turn.
+  - Removed `@derive(Copy)` from large 120B/128B optimizer structs (`GoldilocksConfig`, `GoldilocksOptimizer`).
+- **Measured `--opt 3 --lto full` Speedups:**
+  - **N=2,500 scale P50:** `1,629 µs` → **`513 µs`** (**3.18× faster** than `v0.0.1`, **2.81× faster** than Rust's `1,440 µs`); **P99:** `7,270 µs` → **`1,853 µs`** (**3.92× faster**).
+  - **N=500 scale P50:** `477 µs` → **`244 µs`**; **`blood bench` `bench_plan_turn_500`:** `333.1 µs` → **`167.1 µs` median** (`170.5 µs` p95, `5.6 MiB` peak RSS).
+  - **500-tool ablation average latency:** `532 µs` → **`332 µs`** (maintaining **100.0% F1 / Recall / Precision / Prereq / KV-cache**, **0.0% trap**, **159 tok/turn**).
+  - **500-tool index build:** `7.34 ms` → **`5.35 ms`** median (`5.7 MiB` RSS); `MCP-Guard`: **`833.4 ns`**; `ETDI SHA-256`: **`715.8 ns`**.
+
+### 🚀 Added
+
+- **Stateful Generation-Tagged C11 & Freestanding Edge WASM ABI v2 (`src/abi_exports.blood`, `include/bloodytools.h`):**
+  - Backed by Blood's cross-thread, type-checked, generation-tagged `std.hot` handle table (zero `unsafe` code; double-free and use-after-free safely return `-6` with zero UB).
+  - 15 exported `@export("bt_*")` symbols: `bt_version` (`2`), `bt_engine_new`, `bt_engine_free`, `bt_engine_register_tool_json`, `bt_engine_register_skill_md`, `bt_engine_hydrate_skill_json`, `bt_engine_plan_turn_json`, `bt_engine_record_feedback_json`, `bt_engine_export_state_json`, `bt_engine_import_state_json`, `bt_engine_audit_summary_json`, `bt_sha256_hex`, `bt_scan_manifest`, `bt_compile_tool_json`, and `bt_parse_model_calls`.
+  - Freestanding `bloodytools.wasm` compiles with **0 external imports** (`525.4 KB` raw / **`211.6 KB` gzipped** with `--opt z --lto full`).
+  - Added live zero-dependency integration demos verified across Python 3 (`examples/python_ffi_demo.py`, **`0.252 ms`** paraphrase plan), Node.js, and Bun (`examples/wasm_edge_demo.mjs`, **`2.69 ms`** cold WASM plan in Bun).
+- **Concurrent Multi-Client Router Daemon & Active Background Markov Prefetch (`src/server.blood`):**
+  - Upgraded `bloodytools serve` to a bounded `PoolTasks` worker pool (`Shared<Mutex<RouterState>>` + `Channel<std.os.Fd>`) with socket read/write outside the mutex lock.
+  - Wired 2 dedicated background Markov speculative prefetch workers (`Channel<PrefetchJob>`) enforcing grounded-parameter projection, the 6-point safety gate, and O(1) `write_epoch` coherence invalidation (`prefetch_hit: true` verified over live multi-client loopback TCP).
+- **Full 500-Tool Paraphrase Recall Suite (`src/index.blood`, `src/evals.blood`):**
+  - Enriched orthogonal concept clusters in `SemanticConcept (256-D)` and upgraded `eval-embedders` to the full 500-tool 18-core + 10-paraphrase head-to-head: **`93.33%` paraphrase F1** (`92.50%` Recall, `95.00%` Precision, `0.00%` Trap) at **`601.64 µs` p50** (vs `74.17%` F1 for `SubwordHash 128-D`).
+- **Live Local Ollama SLM Evaluation Harnesses (`src/live_eval.blood`, `src/main.blood`):**
+  - Added pure-Blood `/api/chat` client (`ollama_chat`) with Polyglot fallback parsing plus 3 live evaluation commands: `eval-live [MODEL] [HOST] [all|lattice]`, `eval-workspace [MODEL] [HOST]`, and `eval-live-paraphrase [MODEL] [HOST]`.
+
+### 🛡️ Security & Code Quality
+
+- **HashDoS-Hardened HTTP Header Parsing (`src/server.blood`):** Upgraded `ParsedHttpRequest.headers` to OS-CSPRNG-keyed `std.SecureMap<str, str>` (SipHash-1-3).
+- **Lint & Verification Polish:** Resolved all `sleep_in_test`, `manual_for_else`, `needless_clone`, `unmarked_copy`, `large_copy_struct`, `unused_fails`, and `unused_needs` lint findings (**42/42 tests passing**, `blood check` ok, `blood lint` exit code `0` with 0 errors and 0 warnings).
+
 ## [0.0.1] - 2026-12-30
 
 Initial release — complete, zero-dependency native **Blood (`v0.0.24`)** rebuild of the mathematical AI agent tool-lattice engine, zero-trust security kernel, progressive skill disclosure system, standalone MCP/UTCP gateway daemon, C11 shared library, and WebAssembly runtime.

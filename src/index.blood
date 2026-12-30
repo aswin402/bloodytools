@@ -108,27 +108,108 @@ pub fn l2_normalize(mut vec: Vec<f64>) {
 }
 
 priv fn l2_normalize_range(mut vec: Vec<f64>, start: u64, end: u64) {
-    let norm_sq: f64 = 0.0
-    for i in start..end {
-        norm_sq += vec[i] * vec[i]
+    let xs: [f64] = vec.view_of()
+    let acc = std.simd.f64x4.splat(0.0)
+    let i: u64 = start
+    while i + 4u64 <= end {
+        let v = std.simd.f64x4.load_slice(xs, i)
+        acc = std.simd.f64x4.fma(v, v, acc)
+        i += 4u64
+    }
+    let norm_sq: f64 = std.simd.f64x4.reduce_add(acc)
+    while i < end {
+        norm_sq += xs[i] * xs[i]
+        i += 1u64
     }
     if norm_sq > 1e-12 {
         let inv: f64 = 1.0 / std.f64.sqrt(norm_sq)
-        for i in start..end {
-            vec[i] *= inv
+        let vinv = std.simd.f64x4.splat(inv)
+        let dst = vec.items.slice_mut(0u64, vec.len())
+        let j: u64 = start
+        while j + 4u64 <= end {
+            let v = std.simd.f64x4.load_slice(dst, j)
+            let scaled = std.simd.f64x4.mul(v, vinv)
+            std.simd.f64x4.store_slice(scaled, mut dst, j)
+            j += 4u64
+        }
+        while j < end {
+            dst[j] *= inv
+            j += 1u64
         }
     }
 }
 
+/// SIMD-accelerated (`f64x4` dual-FMA) cosine similarity for L2-normalized vectors.
 pub fn cosine_similarity(a: [f64], b: [f64]) -> f64 {
-    if a.len() != b.len() || a.len() == 0 {
+    let n = a.len()
+    if n != b.len() || n == 0 {
         return 0.0
     }
-    let dot: f64 = 0.0
-    for i in 0u64..a.len() {
+    let acc0 = std.simd.f64x4.splat(0.0)
+    let acc1 = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0
+    while i + 8u64 <= n {
+        let a0 = std.simd.f64x4.load_slice(a, i)
+        let b0 = std.simd.f64x4.load_slice(b, i)
+        let a1 = std.simd.f64x4.load_slice(a, i + 4u64)
+        let b1 = std.simd.f64x4.load_slice(b, i + 4u64)
+        acc0 = std.simd.f64x4.fma(a0, b0, acc0)
+        acc1 = std.simd.f64x4.fma(a1, b1, acc1)
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        let a0 = std.simd.f64x4.load_slice(a, i)
+        let b0 = std.simd.f64x4.load_slice(b, i)
+        acc0 = std.simd.f64x4.fma(a0, b0, acc0)
+        i += 4u64
+    }
+    let dot: f64 = std.simd.f64x4.reduce_add(std.simd.f64x4.add(acc0, acc1))
+    while i < n {
         dot += a[i] * b[i]
+        i += 1u64
     }
     std.f64.clamp(dot, -1.0, 1.0)
+}
+
+/// Ultra-fast AVX2 `f32x8` dual-FMA dot product against a flat contiguous `f32` embedding slab.
+/// 128-D runs in 8 loop iterations (16 floats/iter); 256-D runs in 16 iterations with zero pointer chasing!
+@inline
+priv fn cosine_similarity_f32_slab(q: [f32], slab: [f32], offset: u64, dim: u64) -> f64 {
+    if q.len() != dim || dim == 0u64 || offset + dim > slab.len() {
+        return 0.0
+    }
+    let acc0 = std.simd.f32x8.splat(0.0f32)
+    let acc1 = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0
+    while i + 16u64 <= dim {
+        let q0 = std.simd.f32x8.load_slice(q, i)
+        let s0 = std.simd.f32x8.load_slice(slab, offset + i)
+        let q1 = std.simd.f32x8.load_slice(q, i + 8u64)
+        let s1 = std.simd.f32x8.load_slice(slab, offset + i + 8u64)
+        acc0 = std.simd.f32x8.fma(q0, s0, acc0)
+        acc1 = std.simd.f32x8.fma(q1, s1, acc1)
+        i += 16u64
+    }
+    while i + 8u64 <= dim {
+        let q0 = std.simd.f32x8.load_slice(q, i)
+        let s0 = std.simd.f32x8.load_slice(slab, offset + i)
+        acc0 = std.simd.f32x8.fma(q0, s0, acc0)
+        i += 8u64
+    }
+    let dot: f64 = std.simd.f32x8.reduce_add(std.simd.f32x8.add(acc0, acc1)).to_f64()
+    while i < dim {
+        dot += (q[i] * slab[offset + i]).to_f64()
+        i += 1u64
+    }
+    std.f64.clamp(dot, -1.0, 1.0)
+}
+
+priv fn to_f32_vec(v: [f64]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(v.len())
+    for i in 0u64..v.len() {
+        out.push(v[i].to_f32())
+    }
+    out
 }
 
 priv fn vocab_matches(term: str, vocab: [str]) -> bool {
@@ -146,14 +227,14 @@ priv fn vocab_matches(term: str, vocab: [str]) -> bool {
 /// Maps a normalized query/tool term to matching orthogonal domain concept cluster indices (0..20).
 priv fn match_concept_clusters(term: str) -> Vec<u64> {
     let hits: Vec<u64> = []
-    if vocab_matches(term, ["weather", "forecast", "temperature", "rain", "raining", "umbrella", "sunny", "cloudy", "climate", "celsius", "fahrenheit", "humid", "humidity", "storm", "snow", "wind", "degrees", "meteorology", "sky"]) { hits.push(0) }
-    if vocab_matches(term, ["refund", "reimburse", "reimbursement", "money", "buyer", "customer", "order", "purchase", "damaged", "cracked", "broken", "defective", "payment", "chargeback", "cents", "receipt", "billing", "invoice"]) { hits.push(1) }
-    if vocab_matches(term, ["k8s", "kubernetes", "pod", "kubectl", "crashloop", "crash", "oom", "oomkill", "container", "cluster", "namespace", "restart", "restarting", "evicted", "logs"]) { hits.push(2) }
+    if vocab_matches(term, ["weather", "forecast", "temperature", "rain", "raining", "umbrella", "sunny", "cloudy", "climate", "celsius", "fahrenheit", "humid", "humidity", "storm", "snow", "wind", "degrees", "meteorology", "sky", "freezing", "chilly", "drizzle", "downpour", "outside"]) { hits.push(0) }
+    if vocab_matches(term, ["refund", "reimburse", "reimbursement", "money", "buyer", "customer", "order", "purchase", "damaged", "cracked", "broken", "defective", "payment", "chargeback", "cents", "receipt", "billing", "invoice", "shipment", "package"]) { hits.push(1) }
+    if vocab_matches(term, ["k8s", "kubernetes", "pod", "kubectl", "crashloop", "crash", "crashing", "dying", "oom", "oomkill", "container", "cluster", "namespace", "restart", "restarting", "evicted", "logs"]) { hits.push(2) }
     if vocab_matches(term, ["manifest", "yaml", "deploy", "rollout", "workload", "helm", "helmfile"]) { hits.push(3) }
     if vocab_matches(term, ["docker", "dockerfile", "compose", "daemon", "localcontainer"]) { hits.push(4) }
     if vocab_matches(term, ["slack", "channel", "chat", "chatroom", "room", "teammate", "teammates", "team", "notify", "announce", "broadcast", "ping", "message", "alert"]) { hits.push(5) }
     if vocab_matches(term, ["email", "mail", "smtp", "inbox", "memo", "electronic", "correspondence", "recipient", "subject", "letter", "newsletter"]) { hits.push(6) }
-    if vocab_matches(term, ["git", "github", "branch", "commit", "push", "pull", "merge", "review", "diff", "pr", "upload"]) { hits.push(7) }
+    if vocab_matches(term, ["git", "github", "branch", "commit", "push", "pull", "merge", "review", "diff", "pr", "upload", "uncommitted", "changed", "modified"]) { hits.push(7) }
     if vocab_matches(term, ["github", "issue", "issues", "bug", "bugs", "leak", "ticket", "backlog", "tracker", "triage"]) { hits.push(8) }
     if vocab_matches(term, ["sentry", "exception", "exceptions", "stacktrace", "panic", "crashlytics", "traceback", "unhandled", "runtime"]) { hits.push(9) }
     if vocab_matches(term, ["grep", "regex", "occurrence", "occurrences", "pattern", "codebase", "source", "match", "symbol", "usage", "usages"]) { hits.push(10) }
@@ -229,12 +310,17 @@ pub struct AspectWeight {
     pub weight: f64
 }
 
-/// Multi-field hybrid BM25+ + TDWA dense vector index backed by contiguous storage
-/// and an inverted posting table for sub-millisecond retrieval at N=2,500+.
+/// Multi-field hybrid BM25+ + TDWA dense vector index backed by contiguous `f32`
+/// SIMD embedding slabs, inverted postings, and precomputed Horn effect providers
+/// for sub-millisecond retrieval at N=2,500+.
 pub struct HybridToolIndex {
     weights: FieldWeights
     tools: Vec<IndexedTool>
+    embedding_slab: Vec<f32>
+    embed_dim: u64
     id_to_idx: Map<str, u64>
+    effect_providers: Map<str, Vec<u64>>
+    skill_slots: Vec<u64>
     postings: Map<str, Vec<Posting>>
     sorted_terms: Vec<str>
     df: Map<str, u64>
@@ -243,6 +329,25 @@ pub struct HybridToolIndex {
 
 pub fn HybridToolIndex.tool_count(idx: HybridToolIndex) -> u64 {
     idx.tools.len()
+}
+
+pub fn HybridToolIndex.matches_slice(idx: HybridToolIndex, tools: [ToolDescriptor]) -> bool {
+    let n = tools.len()
+    if idx.tools.len() != n { return false }
+    if n == 0u64 { return true }
+    idx.tools[0].id == tools[0].id && idx.tools[n - 1u64].id == tools[n - 1u64].id
+}
+
+pub fn HybridToolIndex.slot_of(idx: HybridToolIndex, id: str) -> Option<u64> {
+    idx.id_to_idx.get_cloned_str(id)
+}
+
+pub fn HybridToolIndex.effect_provider_slots(idx: HybridToolIndex, pred: str) -> Option<view Vec<u64>> {
+    idx.effect_providers.get_view_str(pred)
+}
+
+pub fn HybridToolIndex.skill_slots_view(idx: HybridToolIndex) -> [u64] {
+    idx.skill_slots.view_of()
 }
 
 /// Precomputes default TSCG compact token count matching `compile_tool` with default options.
@@ -289,8 +394,15 @@ pub fn HybridToolIndex.build(
     embedder: EmbedderKind,
     weights: FieldWeights,
 ) -> HybridToolIndex {
+    let embed_dim: u64 = match embedder {
+        .SubwordHash => EMBED_DIM,
+        .SemanticConcept => CONCEPT_EMBED_DIM,
+    }
     let indexed: Vec<IndexedTool> = Vec.with_capacity(tools.len())
+    let embedding_slab: Vec<f32> = Vec.with_capacity(tools.len() * embed_dim)
     let id_to_idx: Map<str, u64> = Map.with_capacity(tools.len())
+    let effect_providers: Map<str, Vec<u64>> = Map.new()
+    let skill_slots: Vec<u64> = []
     let postings: Map<str, Vec<Posting>> = Map.new()
     let df: Map<str, u64> = Map.new()
     let total_len: f64 = 0.0
@@ -330,14 +442,7 @@ pub fn HybridToolIndex.build(
 
             let prev_df: u64 = df.get_cloned_str(term) ?? 0
             df.insert(term.clone(), prev_df + 1)
-
-            if postings.get_view_str(term) is .Some(_) {
-                let prev_list = postings.remove(term) ?? []
-                prev_list.push(Posting { slot, tf })
-                postings.insert(term.clone(), move prev_list)
-            } else {
-                postings.insert(term.clone(), [Posting { slot, tf }])
-            }
+            postings.push_entry(term.clone(), Posting { slot, tf })
         }
         if doc_len < 1.0 { doc_len = 1.0 }
         total_len += doc_len
@@ -356,11 +461,20 @@ pub fn HybridToolIndex.build(
             tdwa.push(0.45 * e_name[i] + 0.30 * e_desc[i] + 0.25 * e_sq[i])
         }
         l2_normalize(mut tdwa)
+        for i in 0u64..dim {
+            embedding_slab.push(tdwa[i].to_f32())
+        }
 
         let compact_tok = estimate_default_compact_tokens(tool)
         let verbose_tok = tool.verbose_json_tokens()
 
         id_to_idx.insert(tool.id.clone(), slot)
+        if tool.r#namespace == "skill" {
+            skill_slots.push(slot)
+        }
+        for eff in tool.add_effects {
+            effect_providers.push_entry(eff.clone(), slot)
+        }
         indexed.push(IndexedTool {
             id: tool.id.clone(),
             r#namespace: tool.r#namespace.clone(),
@@ -386,7 +500,11 @@ pub fn HybridToolIndex.build(
     HybridToolIndex {
         weights,
         tools: move indexed,
+        embedding_slab: move embedding_slab,
+        embed_dim,
         id_to_idx: move id_to_idx,
+        effect_providers: move effect_providers,
+        skill_slots: move skill_slots,
         postings: move postings,
         sorted_terms: move sorted_terms,
         df: move df,
@@ -497,6 +615,7 @@ pub fn HybridToolIndex.score_clause_subset(
         return out
     }
     let q_vec = embed_text(embedder, std.text.join(q_terms, " "))
+    let q_f32 = to_f32_vec(q_vec.view_of())
     let k1: f64 = 1.2
     let b: f64 = 0.65
     let delta_plus: f64 = 0.5
@@ -528,7 +647,10 @@ pub fn HybridToolIndex.score_clause_subset(
         let .Some(slot) = idx.id_to_idx.get_view_str(id) else { continue }
         let entry = idx.tools[slot]
         let bm25_norm: f64 = if max_bm25 > 1e-9 { raw_bm25[i] / max_bm25 } else { 0.0 }
-        let sem_sim: f64 = std.f64.max(cosine_similarity(q_vec.view_of(), entry.tdwa_embedding.view_of()), 0.0)
+        let sem_sim: f64 = std.f64.max(
+            cosine_similarity_f32_slab(q_f32.view_of(), idx.embedding_slab.view_of(), slot * idx.embed_dim, idx.embed_dim),
+            0.0,
+        )
         let base: f64 = alpha_eff * bm25_norm + (1.0 - alpha_eff) * sem_sim
         let anti_penalty: f64 = if base > 0.05 && !entry.anti_phrases.is_empty() {
             compute_anti_penalty(q_terms.view_of(), q_vec.view_of(), entry, idx)
@@ -574,6 +696,9 @@ pub fn HybridToolIndex.score_top_candidates(
     }
     let q_terms = tokenize_query_terms(query)
     let q_vec = embed_text(embedder, std.text.join(q_terms, " "))
+    let q_f32 = to_f32_vec(q_vec.view_of())
+    let slab: [f32] = idx.embedding_slab.view_of()
+    let dim: u64 = idx.embed_dim
 
     let raw_bm25: Vec<f64> = Vec.filled(n_tools, 0.0)
     let k1: f64 = 1.2
@@ -615,14 +740,20 @@ pub fn HybridToolIndex.score_top_candidates(
     let lex_conf: f64 = if max_bm25 > 1e-9 { max_bm25 / (max_bm25 + 4.0) } else { 0.0 }
     let alpha_eff: f64 = idx.weights.bm25_alpha * lex_conf
 
-    let scored: Vec<RelevanceBreakdown> = Vec.with_capacity(n_tools)
+    // Zero-string-clone lightweight `Copy` slot scoring over contiguous f32 SIMD slab!
+    let slots: Vec<SlotScore> = Vec.with_capacity(n_tools)
+    let q_f32_view: [f32] = q_f32.view_of()
+    let inv_max_bm25: f64 = if max_bm25 > 1e-9 { 1.0 / max_bm25 } else { 0.0 }
+    let one_minus_alpha: f64 = 1.0 - alpha_eff
     for slot in 0u64..n_tools {
-        let entry = idx.tools[slot]
-        let bm25_norm: f64 = if max_bm25 > 1e-9 { raw_bm25[slot] / max_bm25 } else { 0.0 }
-        let sem_sim: f64 = std.f64.max(cosine_similarity(q_vec.view_of(), entry.tdwa_embedding.view_of()), 0.0)
-        let base: f64 = alpha_eff * bm25_norm + (1.0 - alpha_eff) * sem_sim
-        let anti_penalty: f64 = if base > 0.05 && !entry.anti_phrases.is_empty() {
-            compute_anti_penalty(q_terms.view_of(), q_vec.view_of(), entry, idx)
+        let bm25_norm: f64 = raw_bm25[slot] * inv_max_bm25
+        let sem_sim: f64 = std.f64.max(
+            cosine_similarity_f32_slab(q_f32_view, slab, slot * dim, dim),
+            0.0,
+        )
+        let base: f64 = alpha_eff * bm25_norm + one_minus_alpha * sem_sim
+        let anti_penalty: f64 = if base > 0.05 && !idx.tools[slot].anti_phrases.is_empty() {
+            compute_anti_penalty(q_terms.view_of(), q_vec.view_of(), idx.tools[slot], idx)
         } else {
             0.0
         }
@@ -630,15 +761,42 @@ pub fn HybridToolIndex.score_top_candidates(
             base * (1.0 - 0.62 * anti_penalty) - idx.weights.anti_pattern_lambda * 0.38 * anti_penalty,
             0.0,
         )
-        scored.push(RelevanceBreakdown {
-            tool_id: entry.id.clone(),
-            bm25_norm,
-            semantic_sim: sem_sim,
-            anti_penalty,
-            final_score,
+        slots.push(SlotScore {
+            slot,
+            bm25_norm: bm25_norm.to_f32(),
+            sem_sim: sem_sim.to_f32(),
+            anti_penalty: anti_penalty.to_f32(),
+            final_score: final_score.to_f32(),
         })
     }
 
+    // Sort compact 24-byte `Copy` slots (zero String clones!), then materialize ONLY top `limit`.
+    slots.sort_by { a, b =>
+        if a.final_score > b.final_score {
+            Ordering.Less
+        } else if a.final_score < b.final_score {
+            Ordering.Greater
+        } else if a.slot < b.slot {
+            Ordering.Less
+        } else if a.slot > b.slot {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let out_n = std.num.min(limit, slots.len())
+    let scored: Vec<RelevanceBreakdown> = Vec.with_capacity(out_n)
+    for k in 0u64..out_n {
+        let s = slots[k]
+        scored.push(RelevanceBreakdown {
+            tool_id: idx.tools[s.slot].id.clone(),
+            bm25_norm: s.bm25_norm.to_f64(),
+            semantic_sim: s.sem_sim.to_f64(),
+            anti_penalty: s.anti_penalty.to_f64(),
+            final_score: s.final_score.to_f64(),
+        })
+    }
+    // Preserve deterministic tie-breaking by `tool_id` among identical top scores
     scored.sort_by { a, b =>
         if a.final_score > b.final_score {
             Ordering.Less
@@ -648,10 +806,16 @@ pub fn HybridToolIndex.score_top_candidates(
             a.tool_id.cmp(b.tool_id)
         }
     }
-    if limit < scored.len() {
-        scored.truncate(limit)
-    }
     scored
+}
+
+@derive(Copy)
+priv struct SlotScore {
+    slot: u64
+    bm25_norm: f32
+    sem_sim: f32
+    anti_penalty: f32
+    final_score: f32
 }
 
 /// Naive single-field flat BM25 baseline with `[0, 1]`-normalized scores (for ablations).

@@ -74,17 +74,15 @@ pub fn ToolScheduler.execute_batch(
     let parallel_batches: u64 = 0
     let serial_steps: u64 = 0
 
-    let all_safe = true
-    for i in 0u64..calls.len() {
+    let all_safe = for i in 0u64..calls.len() {
         let safe = if descriptors.get_view_str(calls[i].tool_id) is .Some(d) {
             d.annotations.concurrency_safe
         } else {
             false
         }
-        if !safe {
-            all_safe = false
-            break
-        }
+        if !safe { break false }
+    } else {
+        true
     }
 
     if sched.config.strict_batch_escalation && !all_safe {
@@ -151,17 +149,15 @@ pub fn ToolScheduler.execute_batch_parallel(
     let parallel_batches: u64 = 0
     let serial_steps: u64 = 0
 
-    let all_safe = true
-    for i in 0u64..calls.len() {
+    let all_safe = for i in 0u64..calls.len() {
         let safe = if descriptors.get_view_str(calls[i].tool_id) is .Some(d) {
             d.annotations.concurrency_safe
         } else {
             false
         }
-        if !safe {
-            all_safe = false
-            break
-        }
+        if !safe { break false }
+    } else {
+        true
     }
 
     if sched.config.strict_batch_escalation && !all_safe {

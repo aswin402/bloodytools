@@ -482,11 +482,11 @@ priv fn predicate_matches(val: Option<view JsonValue>, pred: ArgPredicate, effec
     match pred {
         .PathPrefixAllow(prefixes) => {
             let ok = if v.as_str() is .Some(s) {
-                let matched = false
                 for pre in prefixes {
-                    if s.starts_with(pre) { matched = true; break }
+                    if s.starts_with(pre) { break true }
+                } else {
+                    false
                 }
-                matched
             } else {
                 false
             }
@@ -508,11 +508,11 @@ priv fn predicate_matches(val: Option<view JsonValue>, pred: ArgPredicate, effec
         .DomainSuffixAllow(suffixes) => {
             let ok = if v.as_str() is .Some(s) {
                 let lower = to_ascii_lower(s)
-                let matched = false
                 for suf in suffixes {
-                    if lower.ends_with(to_ascii_lower(suf)) { matched = true; break }
+                    if lower.ends_with(to_ascii_lower(suf)) { break true }
+                } else {
+                    false
                 }
-                matched
             } else {
                 false
             }

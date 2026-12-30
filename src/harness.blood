@@ -186,7 +186,7 @@ pub fn ToolLattice.plan_turn(
         lat.graph,
         world,
         budget,
-        lat.prev_tool.clone(),
+        lat.prev_tool,
         lat.prev_working_set,
         aligner_opt,
         false,

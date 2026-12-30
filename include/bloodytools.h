@@ -23,8 +23,17 @@ extern "C" {
 #endif
 
 extern int32_t bt_compile_tool_json(const uint8_t *mcp_tool_json_ptr, size_t mcp_tool_json_len, uint8_t *out_buf_ptr, size_t out_buf_len);
+extern int32_t bt_engine_audit_summary_json(uint64_t handle, uint8_t *out_buf_ptr, size_t out_buf_len);
+extern int32_t bt_engine_export_state_json(uint64_t handle, uint8_t *out_buf_ptr, size_t out_buf_len);
+extern int32_t bt_engine_free(uint64_t handle);
+extern int32_t bt_engine_hydrate_skill_json(uint64_t handle, const uint8_t *req_json_ptr, size_t req_json_len, uint8_t *out_buf_ptr, size_t out_buf_len);
+extern int32_t bt_engine_import_state_json(uint64_t handle, const uint8_t *state_json_ptr, size_t state_json_len);
+extern uint64_t bt_engine_new(const uint8_t *config_json_ptr, size_t config_json_len);
+extern int32_t bt_engine_plan_turn_json(uint64_t handle, const uint8_t *req_json_ptr, size_t req_json_len, uint8_t *out_buf_ptr, size_t out_buf_len);
+extern int32_t bt_engine_record_feedback_json(uint64_t handle, const uint8_t *fb_json_ptr, size_t fb_json_len);
+extern int32_t bt_engine_register_skill_md(uint64_t handle, const uint8_t *skill_md_ptr, size_t skill_md_len, uint8_t *out_buf_ptr, size_t out_buf_len);
+extern int32_t bt_engine_register_tool_json(uint64_t handle, const uint8_t *tool_json_ptr, size_t tool_json_len, uint8_t *out_buf_ptr, size_t out_buf_len);
 extern int32_t bt_parse_model_calls(const uint8_t *model_output_ptr, size_t model_output_len, uint8_t *out_buf_ptr, size_t out_buf_len);
-extern int32_t bt_plan_catalog_json(const uint8_t *query_ptr, size_t query_len, uint32_t catalog_size, uint8_t *out_buf_ptr, size_t out_buf_len);
 extern int32_t bt_scan_manifest(const uint8_t *name_ptr, size_t name_len, const uint8_t *desc_ptr, size_t desc_len, uint8_t *out_buf_ptr, size_t out_buf_len);
 extern int32_t bt_sha256_hex(const uint8_t *input_ptr, size_t input_len, uint8_t *out_buf_ptr, size_t out_buf_len);
 extern uint32_t bt_version(void);
