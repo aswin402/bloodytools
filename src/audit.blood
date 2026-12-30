@@ -1,0 +1,314 @@
+namespace bloodytools
+
+// Layer 5c: Tamper-Evident SHA-256 Hash-Chained JSONL Security & Telemetry Audit Log.
+// `entry_hash = sha256("{seq}|{prev_hash}|{canonical_event_json}")`
+
+pub const GENESIS_HASH: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+pub enum AuditEventKind {
+    ToolRegistered { tool_id: str, content_hash: str, source: str }
+    ToolQuarantined { tool_id: str, findings: Vec<str> }
+    RugPullBlocked { tool_id: str, pinned_hash: str, live_hash: str }
+    TurnPlanned {
+        turn_id: u64
+        ready_count: u64
+        locked_count: u64
+        compact_tokens: u64
+        verbose_tokens: u64
+        kv_cache_hit: bool
+    }
+    ToolExecuted { tool_id: str, success: bool }
+    PolicyBlocked { tool_id: str, rule: str, reason: str }
+    IfcBlocked { tool_id: str, detail: str }
+    SkillHydrated { slug: str, section: Option<str>, hydrated_tokens: u64, full_tokens: u64 }
+    SkillQuarantined { slug: str, reason: str }
+    FederationSynced { backend: str, registered: u64, poisoned: u64, rug_pulls: u64 }
+    ApprovalRequested { ticket_id: str, tool_id: str, args_hash: str, rule: str }
+    ApprovalGranted { ticket_id: str, approver: str }
+    ApprovalConsumed { ticket_id: str, tool_id: str, approver: str, args_hash: str }
+}
+
+pub fn AuditEventKind.kind_name(k: AuditEventKind) -> str {
+    match k {
+        .ToolRegistered { .. } => "tool_registered",
+        .ToolQuarantined { .. } => "tool_quarantined",
+        .RugPullBlocked { .. } => "rug_pull_blocked",
+        .TurnPlanned { .. } => "turn_planned",
+        .ToolExecuted { .. } => "tool_executed",
+        .PolicyBlocked { .. } => "policy_blocked",
+        .IfcBlocked { .. } => "ifc_blocked",
+        .SkillHydrated { .. } => "skill_hydrated",
+        .SkillQuarantined { .. } => "skill_quarantined",
+        .FederationSynced { .. } => "federation_synced",
+        .ApprovalRequested { .. } => "approval_requested",
+        .ApprovalGranted { .. } => "approval_granted",
+        .ApprovalConsumed { .. } => "approval_consumed",
+    }
+}
+
+pub fn AuditEventKind.to_json_value(k: AuditEventKind) -> JsonValue {
+    let m: Map<str, JsonValue> = Map.new()
+    m.insert("kind", JsonValue.Str(k.kind_name()))
+    match k {
+        .ToolRegistered { tool_id, content_hash, source } => {
+            m.insert("tool_id", JsonValue.Str(tool_id.clone()))
+            m.insert("content_hash", JsonValue.Str(content_hash.clone()))
+            m.insert("source", JsonValue.Str(source.clone()))
+        },
+        .ToolQuarantined { tool_id, findings } => {
+            m.insert("tool_id", JsonValue.Str(tool_id.clone()))
+            let arr: Vec<JsonValue> = Vec.with_capacity(findings.len())
+            for f in findings { arr.push(JsonValue.Str(f.clone())) }
+            m.insert("findings", JsonValue.Array(move arr))
+        },
+        .RugPullBlocked { tool_id, pinned_hash, live_hash } => {
+            m.insert("tool_id", JsonValue.Str(tool_id.clone()))
+            m.insert("pinned_hash", JsonValue.Str(pinned_hash.clone()))
+            m.insert("live_hash", JsonValue.Str(live_hash.clone()))
+        },
+        .TurnPlanned { turn_id, ready_count, locked_count, compact_tokens, verbose_tokens, kv_cache_hit } => {
+            m.insert("turn_id", JsonValue.Int(turn_id.to_i64()))
+            m.insert("ready_count", JsonValue.Int(ready_count.to_i64()))
+            m.insert("locked_count", JsonValue.Int(locked_count.to_i64()))
+            m.insert("compact_tokens", JsonValue.Int(compact_tokens.to_i64()))
+            m.insert("verbose_tokens", JsonValue.Int(verbose_tokens.to_i64()))
+            m.insert("kv_cache_hit", JsonValue.Bool(kv_cache_hit))
+        },
+        .ToolExecuted { tool_id, success } => {
+            m.insert("tool_id", JsonValue.Str(tool_id.clone()))
+            m.insert("success", JsonValue.Bool(success))
+        },
+        .PolicyBlocked { tool_id, rule, reason } => {
+            m.insert("tool_id", JsonValue.Str(tool_id.clone()))
+            m.insert("rule", JsonValue.Str(rule.clone()))
+            m.insert("reason", JsonValue.Str(reason.clone()))
+        },
+        .IfcBlocked { tool_id, detail } => {
+            m.insert("tool_id", JsonValue.Str(tool_id.clone()))
+            m.insert("detail", JsonValue.Str(detail.clone()))
+        },
+        .SkillHydrated { slug, section, hydrated_tokens, full_tokens } => {
+            m.insert("slug", JsonValue.Str(slug.clone()))
+            if section is .Some(sec) { m.insert("section", JsonValue.Str(sec.clone())) }
+            m.insert("hydrated_tokens", JsonValue.Int(hydrated_tokens.to_i64()))
+            m.insert("full_tokens", JsonValue.Int(full_tokens.to_i64()))
+        },
+        .SkillQuarantined { slug, reason } => {
+            m.insert("slug", JsonValue.Str(slug.clone()))
+            m.insert("reason", JsonValue.Str(reason.clone()))
+        },
+        .FederationSynced { backend, registered, poisoned, rug_pulls } => {
+            m.insert("backend", JsonValue.Str(backend.clone()))
+            m.insert("registered", JsonValue.Int(registered.to_i64()))
+            m.insert("poisoned", JsonValue.Int(poisoned.to_i64()))
+            m.insert("rug_pulls", JsonValue.Int(rug_pulls.to_i64()))
+        },
+        .ApprovalRequested { ticket_id, tool_id, args_hash, rule } => {
+            m.insert("ticket_id", JsonValue.Str(ticket_id.clone()))
+            m.insert("tool_id", JsonValue.Str(tool_id.clone()))
+            m.insert("args_hash", JsonValue.Str(args_hash.clone()))
+            m.insert("rule", JsonValue.Str(rule.clone()))
+        },
+        .ApprovalGranted { ticket_id, approver } => {
+            m.insert("ticket_id", JsonValue.Str(ticket_id.clone()))
+            m.insert("approver", JsonValue.Str(approver.clone()))
+        },
+        .ApprovalConsumed { ticket_id, tool_id, approver, args_hash } => {
+            m.insert("ticket_id", JsonValue.Str(ticket_id.clone()))
+            m.insert("tool_id", JsonValue.Str(tool_id.clone()))
+            m.insert("approver", JsonValue.Str(approver.clone()))
+            m.insert("args_hash", JsonValue.Str(args_hash.clone()))
+        },
+    }
+    JsonValue.Object(move m)
+}
+
+pub struct AuditEntry {
+    pub seq: u64
+    pub prev_hash: str
+    pub entry_hash: str
+    pub event: JsonValue
+}
+
+pub fn AuditEntry.to_json_line(e: AuditEntry) -> str {
+    let m: Map<str, JsonValue> = Map.new()
+    m.insert("seq", JsonValue.Int(e.seq.to_i64()))
+    m.insert("prev_hash", JsonValue.Str(e.prev_hash.clone()))
+    m.insert("entry_hash", JsonValue.Str(e.entry_hash.clone()))
+    m.insert("event", e.event.clone())
+    JsonValue.Object(move m).to_canonical_json()
+}
+
+pub struct AuditLog {
+    entries: Vec<AuditEntry>
+    head_hash: str
+    pub sink_path: Option<str>
+}
+
+pub fn AuditLog.new() -> AuditLog {
+    AuditLog {
+        entries: [],
+        head_hash: GENESIS_HASH,
+        sink_path: .None,
+    }
+}
+
+pub fn AuditLog.with_file_sink(move log: AuditLog, path: str) -> AuditLog {
+    log.sink_path = .Some(path.clone())
+    log
+}
+
+pub fn AuditLog.record(mut log: AuditLog, move kind: AuditEventKind) -> str {
+    let seq: u64 = log.entries.len() + 1
+    let event = kind.to_json_value()
+    let event_json = event.to_canonical_json()
+    let prev_hash = log.head_hash.clone()
+    let entry_hash = compute_entry_hash(seq, prev_hash, event_json)
+    log.head_hash = entry_hash.clone()
+
+    let entry = AuditEntry {
+        seq,
+        prev_hash: move prev_hash,
+        entry_hash: entry_hash.clone(),
+        event: move event,
+    }
+    log.entries.push(move entry)
+    entry_hash
+}
+
+/// Flushes the full JSONL audit log to `sink_path` if configured.
+pub fn AuditLog.flush_to_disk(log: AuditLog) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if log.sink_path is .Some(path) {
+        if (try std.path.parent(path)).ok() is .Some(parent) && !parent.is_empty() {
+            let _ = try std.sys.Fs.make_dir_all(parent)
+        }
+        std.sys.write_text(path, log.to_jsonl())?
+    }
+}
+
+pub fn AuditLog.len(log: AuditLog) -> u64 { log.entries.len() }
+pub fn AuditLog.is_empty(log: AuditLog) -> bool { log.entries.is_empty() }
+pub fn AuditLog.head_hash(log: AuditLog) -> str { log.head_hash.clone() }
+
+pub fn AuditLog.to_jsonl(log: AuditLog) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for e in log.entries {
+        out.push_str(e.to_json_line())
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+pub fn AuditLog.verify_chain(log: AuditLog) -> u64 fails { LatticeError } {
+    let expected_prev: str = GENESIS_HASH
+    for idx in 0u64..log.entries.len() {
+        let entry = log.entries[idx]
+        let expected_seq = idx + 1
+        if entry.seq != expected_seq {
+            fail LatticeError.WireCommitmentDrift {
+                expected_hash: "seq=$expected_seq",
+                actual_hash: "seq=${entry.seq}",
+            }
+        }
+        if entry.prev_hash != expected_prev {
+            fail LatticeError.WireCommitmentDrift {
+                expected_hash: expected_prev,
+                actual_hash: entry.prev_hash.clone(),
+            }
+        }
+        let recomputed = compute_entry_hash(entry.seq, entry.prev_hash, entry.event.to_canonical_json())
+        if recomputed != entry.entry_hash {
+            fail LatticeError.WireCommitmentDrift {
+                expected_hash: move recomputed,
+                actual_hash: entry.entry_hash.clone(),
+            }
+        }
+        expected_prev = entry.entry_hash.clone()
+    }
+    log.entries.len()
+}
+
+pub fn AuditLog.verify_jsonl(jsonl: str) -> AuditLog fails { LatticeError } {
+    let log = AuditLog.new()
+    for line in jsonl.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let val = parse_json(trimmed)?
+        let .Some(obj) = val.as_object_view() else {
+            fail LatticeError.InvalidConfig { message: "audit JSONL line must be a JSON object" }
+        }
+        let .Some(seq_v) = obj.get_view_str("seq") else {
+            fail LatticeError.InvalidConfig { message: "audit entry missing 'seq'" }
+        }
+        let .Some(seq_i) = seq_v.as_i64() else {
+            fail LatticeError.InvalidConfig { message: "audit entry invalid 'seq'" }
+        }
+        let .Some(prev_v) = obj.get_view_str("prev_hash") else {
+            fail LatticeError.InvalidConfig { message: "audit entry missing 'prev_hash'" }
+        }
+        let .Some(prev_hash) = prev_v.as_str() else {
+            fail LatticeError.InvalidConfig { message: "audit entry invalid 'prev_hash'" }
+        }
+        let .Some(eh_v) = obj.get_view_str("entry_hash") else {
+            fail LatticeError.InvalidConfig { message: "audit entry missing 'entry_hash'" }
+        }
+        let .Some(entry_hash) = eh_v.as_str() else {
+            fail LatticeError.InvalidConfig { message: "audit entry invalid 'entry_hash'" }
+        }
+        let .Some(ev_v) = obj.get_view_str("event") else {
+            fail LatticeError.InvalidConfig { message: "audit entry missing 'event'" }
+        }
+
+        log.head_hash = entry_hash.clone()
+        log.entries.push(AuditEntry {
+            seq: seq_i.to_u64(),
+            prev_hash: move prev_hash,
+            entry_hash: move entry_hash,
+            event: ev_v.to_owned(),
+        })
+    }
+    let _ = log.verify_chain()?
+    log
+}
+
+pub fn AuditLog.summary_json(log: AuditLog) -> JsonValue {
+    let counts: Map<str, i64> = Map.new()
+    for e in log.entries {
+        if e.event.as_object_view() is .Some(o) && o.get_view_str("kind") is .Some(kv) && kv.as_str() is .Some(k) {
+            let prev = counts.get_cloned_str(k) ?? 0
+            counts.insert(move k, prev + 1)
+        }
+    }
+    let counts_map: Map<str, JsonValue> = Map.new()
+    let ckeys: [str] = counts.keys_view()
+    for i in 0u64..ckeys.len() {
+        let k = ckeys[i]
+        counts_map.insert(k.clone(), JsonValue.Int(counts.get_cloned_str(k) ?? 0))
+    }
+
+    let m: Map<str, JsonValue> = Map.new()
+    m.insert("entries", JsonValue.Int(log.entries.len().to_i64()))
+    m.insert("head_hash", JsonValue.Str(log.head_hash.clone()))
+    m.insert("chain_valid", JsonValue.Bool((try log.verify_chain()).is_ok()))
+    m.insert("counts_by_kind", JsonValue.Object(move counts_map))
+    m.insert("jsonl", JsonValue.Str(log.to_jsonl()))
+    JsonValue.Object(move m)
+}
+
+priv fn compute_entry_hash(seq: u64, prev_hash: str, canonical_event_json: str) -> str {
+    sha256_hex("${seq}|${prev_hash}|${canonical_event_json}")
+}
+
+test "audit log hash chain verifies and detects single-byte tampering" {
+    let log = AuditLog.new()
+    let _ = log.record(AuditEventKind.ToolRegistered { tool_id: "fs.read_file", content_hash: "abc123", source: "native" })
+    let _ = log.record(AuditEventKind.PolicyBlocked { tool_id: "fs.read_file", rule: "deny-dotenv", reason: "secrets protected" })
+    let _ = log.record(AuditEventKind.RugPullBlocked { tool_id: "ws.helper", pinned_hash: "111", live_hash: "222" })
+
+    let jsonl = log.to_jsonl()
+    let verified = AuditLog.verify_jsonl(jsonl)?
+    assert verified.len() == 3
+
+    let tampered = jsonl.replace("deny-dotenv", "allow-dotenv")
+    assert (try AuditLog.verify_jsonl(tampered)) is .Err(LatticeError.WireCommitmentDrift { .. })
+}

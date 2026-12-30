@@ -1,0 +1,457 @@
+namespace bloodytools
+
+// Layer 2c: Online Metric-Learning Alignment (`OnlineToolAligner`).
+//
+// Learns org-specific jargon, acronyms, and hard-negative tool margins online
+// from real traces without neural retraining or catastrophic forgetting:
+// - Per-tool EMA centroids in R^D (adapts dynamically to any embedder dim)
+// - Closed-form triplet-margin diagonal metric weights in [0.5, 2.5]^D
+// - Precision-gated lexical alias table with OOV-IDF dominance (`df == 0`)
+// - Deterministic canonical JSON persistence (`to_json` / `from_json`).
+
+pub struct ToolPrototype {
+    pub centroid: Vec<f64>
+    pub success_count: u64
+    pub failure_count: u64
+    pub margin_bias: f64
+}
+
+@derive(Copy)
+pub struct AliasStats {
+    pub pos: f64
+    pub neg: f64
+}
+
+pub struct OnlineToolAligner {
+    pub metric_weights: Vec<f64>
+    pub prototypes: Map<str, ToolPrototype>
+    /// `query_token -> (tool_id -> AliasStats)`
+    pub token_aliases: Map<str, Map<str, AliasStats>>
+    pub total_updates: u64
+    pub triplet_margin: f64
+    pub base_lr: f64
+    pub metric_lr: f64
+}
+
+pub fn OnlineToolAligner.new() -> OnlineToolAligner {
+    OnlineToolAligner {
+        metric_weights: [],
+        prototypes: Map.new(),
+        token_aliases: Map.new(),
+        total_updates: 0,
+        triplet_margin: 0.28,
+        base_lr: 0.42,
+        metric_lr: 0.08,
+    }
+}
+
+pub fn OnlineToolAligner.is_empty(a: OnlineToolAligner) -> bool {
+    a.total_updates == 0
+}
+
+priv fn OnlineToolAligner.ensure_dim(mut a: OnlineToolAligner, dim: u64) {
+    if dim > 0 && a.metric_weights.len() != dim {
+        a.metric_weights = Vec.filled(dim, 1.0)
+    }
+}
+
+pub fn OnlineToolAligner.record_trace(
+    mut a: OnlineToolAligner,
+    query: str,
+    tool_id: str,
+    success: bool,
+    hard_negatives: [str],
+    embedder: EmbedderKind,
+) {
+    let q_terms = tokenize_query_terms(query)
+    if q_terms.is_empty() { return }
+    let q_vec = embed_text(embedder, std.text.join(q_terms, " "))
+    a.ensure_dim(q_vec.len())
+    a.total_updates += 1
+
+    if success {
+        let proto = match a.prototypes.remove(tool_id) {
+            .Some(p) => p,
+            .None => ToolPrototype {
+                centroid: q_vec.clone(),
+                success_count: 0,
+                failure_count: 0,
+                margin_bias: 0.0,
+            },
+        }
+        let lr: f64 = a.base_lr / (1.0 + 0.08 * proto.success_count.to_f64())
+        if proto.success_count == 0 {
+            proto.centroid = q_vec.clone()
+        } else {
+            let lim = std.num.min(proto.centroid.len(), q_vec.len())
+            for i in 0u64..lim {
+                proto.centroid[i] = (1.0 - lr) * proto.centroid[i] + lr * q_vec[i]
+            }
+            l2_normalize(mut proto.centroid)
+        }
+        proto.success_count += 1
+        proto.margin_bias = std.f64.clamp(proto.margin_bias + 0.025, -0.15, 0.14)
+        let pos_centroid = proto.centroid.clone()
+        a.prototypes.insert(tool_id.clone(), move proto)
+
+        let pos_score = a.weighted_cosine(q_vec.view_of(), pos_centroid.view_of())
+
+        for neg_id in hard_negatives {
+            if neg_id == tool_id { continue }
+            let neg_centroid_opt: Option<Vec<f64>> = if a.prototypes.get_view_str(neg_id) is .Some(np) {
+                .Some(np.centroid.clone())
+            } else {
+                .None
+            }
+            let neg_score: f64 = if neg_centroid_opt is .Some(nc) {
+                a.weighted_cosine(q_vec.view_of(), nc.view_of())
+            } else {
+                0.0
+            }
+
+            if pos_score - neg_score < a.triplet_margin {
+                if a.prototypes.remove(neg_id) is .Some(neg_proto) {
+                    let repel = lr * 0.35
+                    let lim = std.num.min(neg_proto.centroid.len(), q_vec.len())
+                    for i in 0u64..lim {
+                        neg_proto.centroid[i] -= repel * q_vec[i]
+                    }
+                    l2_normalize(mut neg_proto.centroid)
+                    neg_proto.margin_bias = std.f64.clamp(neg_proto.margin_bias - 0.02, -0.15, 0.14)
+                    a.prototypes.insert(neg_id.clone(), move neg_proto)
+                }
+                if neg_centroid_opt is .Some(neg_c) {
+                    let lim = std.num.min(a.metric_weights.len(), std.num.min(q_vec.len(), neg_c.len()))
+                    for d in 0u64..lim {
+                        let grad = q_vec[d] * (pos_centroid[d] - neg_c[d])
+                        a.metric_weights[d] = std.f64.clamp(a.metric_weights[d] + a.metric_lr * grad, 0.5, 2.5)
+                    }
+                }
+            }
+        }
+
+        // Update distinctive lexical aliases
+        let unique: Set<str> = Set.new()
+        for term in q_terms {
+            if term.len() >= 3 && !is_generic_alias_stopword(term) && unique.insert(term.clone()) {
+                let tmap: Map<str, AliasStats> = a.token_aliases.remove(term) ?? Map.new()
+                let st: AliasStats = tmap.get_cloned_str(tool_id) ?? AliasStats { pos: 0.0, neg: 0.0 }
+                st.pos += 1.0
+                tmap.insert(tool_id.clone(), st)
+
+                for neg_id in hard_negatives {
+                    if neg_id != tool_id {
+                        let nst: AliasStats = tmap.get_cloned_str(neg_id) ?? AliasStats { pos: 0.0, neg: 0.0 }
+                        nst.neg += 0.65
+                        tmap.insert(neg_id.clone(), nst)
+                    }
+                }
+                a.token_aliases.insert(term.clone(), move tmap)
+            }
+        }
+    } else {
+        if a.prototypes.remove(tool_id) is .Some(proto) {
+            let lim = std.num.min(proto.centroid.len(), q_vec.len())
+            for i in 0u64..lim {
+                proto.centroid[i] -= 0.25 * q_vec[i]
+            }
+            l2_normalize(mut proto.centroid)
+            proto.failure_count += 1
+            proto.margin_bias = std.f64.clamp(proto.margin_bias - 0.04, -0.15, 0.14)
+            a.prototypes.insert(tool_id.clone(), move proto)
+        }
+        for term in q_terms {
+            if a.token_aliases.remove(term) is .Some(tmap) {
+                if tmap.get_view_str(tool_id) is .Some(st) {
+                    let updated = AliasStats { pos: st.pos, neg: st.neg + 1.0 }
+                    tmap.insert(tool_id.clone(), updated)
+                }
+                a.token_aliases.insert(term.clone(), move tmap)
+            }
+        }
+    }
+}
+
+pub fn OnlineToolAligner.alignment_boost(
+    a: OnlineToolAligner,
+    q_terms: [str],
+    q_vec: [f64],
+    tool_id: str,
+) -> f64 {
+    a.alignment_boost_with_oov(q_terms, q_vec, tool_id, { _ => false })
+}
+
+pub fn OnlineToolAligner.alignment_boost_with_oov(
+    a: OnlineToolAligner,
+    q_terms: [str],
+    q_vec: [f64],
+    tool_id: str,
+    is_oov: str -> bool,
+) -> f64 {
+    if a.total_updates == 0 { return 0.0 }
+
+    let proto_boost: f64 = if a.prototypes.get_view_str(tool_id) is .Some(proto) {
+        let sim = a.weighted_cosine(q_vec, proto.centroid.view_of())
+        let conf = proto.success_count.to_f64() / (proto.success_count.to_f64() + 1.0)
+        if sim > 0.32 {
+            conf * (std.f64.max(sim - 0.25, 0.0) * 0.42 + std.f64.max(proto.margin_bias, 0.0))
+        } else if proto.margin_bias < 0.0 {
+            proto.margin_bias * 0.5
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    }
+
+    let best_alias: f64 = 0.0
+    let best_oov_alias: f64 = 0.0
+    let matched_aliases: u64 = 0
+    let neg_penalty: f64 = 0.0
+
+    for i in 0u64..q_terms.len() {
+        let term = q_terms[i]
+        if a.token_aliases.get_view_str(term) is .Some(tmap) {
+            if tmap.get_view_str(tool_id) is .Some(st) {
+                let total = st.pos + st.neg
+                if st.pos >= 1.0 && total > 0.0 {
+                    let precision = st.pos / total
+                    let active_tools: u64 = 0
+                    let vals: [AliasStats] = tmap.values_view()
+                    for j in 0u64..vals.len() {
+                        let s = vals[j]
+                        let denom = std.f64.max(s.pos + s.neg, 1e-9)
+                        if s.pos >= 1.0 && (s.pos / denom) >= 0.65 {
+                            active_tools += 1
+                        }
+                    }
+                    if active_tools == 0 { active_tools = 1 }
+                    let specificity = 1.0 / std.f64.sqrt(active_tools.to_f64())
+                    if precision >= 0.70 {
+                        let strength = std.f64.clamp((st.pos / (st.pos + 0.60)) * precision * specificity, 0.0, 1.0)
+                        if strength > best_alias { best_alias = strength }
+                        if active_tools == 1 && precision >= 0.80 && is_oov(term) {
+                            let oov_str = std.f64.clamp((st.pos / (st.pos + 0.25)) * precision, 0.0, 1.0)
+                            if oov_str > best_oov_alias { best_oov_alias = oov_str }
+                        }
+                        matched_aliases += 1
+                    }
+                } else if st.pos < 0.5 && st.neg >= 0.60 {
+                    neg_penalty += (st.neg / (st.neg + 1.0)) * 0.24
+                }
+            }
+        }
+    }
+
+    let multi_bonus: f64 = if matched_aliases >= 2 { 0.14 } else { 0.0 }
+    let alias_boost = std.f64.min(std.f64.max(best_alias * 0.44 + multi_bonus, best_oov_alias * 0.94), 0.95)
+    std.f64.clamp(proto_boost + alias_boost - std.f64.min(neg_penalty, 0.32), -0.32, 0.98)
+}
+
+pub fn OnlineToolAligner.aspect_alias_coverage(a: OnlineToolAligner, term: str, tool_id: str) -> f64 {
+    let .Some(tmap) = a.token_aliases.get_view_str(term) else { return 0.0 }
+    let .Some(st) = tmap.get_view_str(tool_id) else { return 0.0 }
+    let total = st.pos + st.neg
+    if st.pos >= 1.0 && total > 0.0 {
+        let precision = st.pos / total
+        if precision >= 0.70 {
+            return std.f64.clamp((st.pos / (st.pos + 0.60)) * precision, 0.0, 1.0)
+        }
+    }
+    0.0
+}
+
+pub fn OnlineToolAligner.top_aligned_candidates(
+    a: OnlineToolAligner,
+    q_terms: [str],
+    q_vec: [f64],
+    limit: u64,
+) -> Vec<(str, f64)> {
+    if a.total_updates == 0 || limit == 0 { return [] }
+    let keys: [str] = a.prototypes.keys_view()
+    let scored: Vec<(str, f64)> = []
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        let boost = a.alignment_boost(q_terms, q_vec, id)
+        if boost >= 0.14 {
+            scored.push((id.clone(), boost))
+        }
+    }
+    scored.sort_by { x, y =>
+        if x.1 > y.1 { Ordering.Less }
+        else if x.1 < y.1 { Ordering.Greater }
+        else { x.0.cmp(y.0) }
+    }
+    if limit < scored.len() { scored.truncate(limit) }
+    scored
+}
+
+pub fn OnlineToolAligner.to_json(a: OnlineToolAligner) -> str {
+    a.to_json_value().to_canonical_json()
+}
+
+pub fn OnlineToolAligner.to_json_value(a: OnlineToolAligner) -> JsonValue {
+    let root: Map<str, JsonValue> = Map.new()
+    root.insert("total_updates", JsonValue.Int(a.total_updates.to_i64()))
+
+    let mw: Vec<JsonValue> = Vec.with_capacity(a.metric_weights.len())
+    for x in a.metric_weights {
+        mw.push(JsonValue.Float(std.f64.round(x * 10000.0) / 10000.0))
+    }
+    root.insert("metric_weights", JsonValue.Array(move mw))
+
+    let protos_obj: Map<str, JsonValue> = Map.new()
+    let pkeys: Vec<str> = a.prototypes.keys()
+    pkeys.sort()
+    for id in pkeys {
+        if a.prototypes.get_view_str(id) is .Some(p) {
+            let po: Map<str, JsonValue> = Map.new()
+            po.insert("success_count", JsonValue.Int(p.success_count.to_i64()))
+            po.insert("failure_count", JsonValue.Int(p.failure_count.to_i64()))
+            po.insert("margin_bias", JsonValue.Float(std.f64.round(p.margin_bias * 10000.0) / 10000.0))
+            let c_arr: Vec<JsonValue> = Vec.with_capacity(p.centroid.len())
+            for x in p.centroid {
+                c_arr.push(JsonValue.Float(std.f64.round(x * 10000.0) / 10000.0))
+            }
+            po.insert("centroid", JsonValue.Array(move c_arr))
+            protos_obj.insert(id.clone(), JsonValue.Object(move po))
+        }
+    }
+    root.insert("prototypes", JsonValue.Object(move protos_obj))
+
+    let aliases_obj: Map<str, JsonValue> = Map.new()
+    let akeys: Vec<str> = a.token_aliases.keys()
+    akeys.sort()
+    for tok in akeys {
+        if a.token_aliases.get_view_str(tok) is .Some(tmap) {
+            let m: Map<str, JsonValue> = Map.new()
+            let tkeys: Vec<str> = tmap.keys()
+            tkeys.sort()
+            for tid in tkeys {
+                if tmap.get_view_str(tid) is .Some(st) {
+                    let so: Map<str, JsonValue> = Map.new()
+                    so.insert("pos", JsonValue.Float(st.pos))
+                    so.insert("neg", JsonValue.Float(st.neg))
+                    m.insert(tid.clone(), JsonValue.Object(move so))
+                }
+            }
+            aliases_obj.insert(tok.clone(), JsonValue.Object(move m))
+        }
+    }
+    root.insert("token_aliases", JsonValue.Object(move aliases_obj))
+    JsonValue.Object(move root)
+}
+
+pub fn OnlineToolAligner.from_json(text: str) -> OnlineToolAligner fails { LatticeError } {
+    let val = parse_json(text)?
+    OnlineToolAligner.from_json_value(val)?
+}
+
+pub fn OnlineToolAligner.from_json_value(val: JsonValue) -> OnlineToolAligner fails { LatticeError } {
+    let .Some(root) = val.as_object_view() else {
+        fail LatticeError.InvalidConfig { message: "expected JSON object for OnlineToolAligner" }
+    }
+    let aligner = OnlineToolAligner.new()
+    if root.get_view_str("total_updates") is .Some(u) && u.as_i64() is .Some(n) && n > 0 {
+        aligner.total_updates = n.to_u64()
+    }
+    if root.get_view_str("metric_weights") is .Some(mwv) && mwv.as_array_view() is .Some(arr) {
+        let vec: Vec<f64> = Vec.with_capacity(arr.len())
+        for item in arr {
+            if item.as_f64() is .Some(x) { vec.push(x) }
+        }
+        if !vec.is_empty() { aligner.metric_weights = move vec }
+    }
+    if root.get_view_str("prototypes") is .Some(pv) && pv.as_object_view() is .Some(pmap) {
+        let pkeys: [str] = pmap.keys_view()
+        for i in 0u64..pkeys.len() {
+            let id = pkeys[i]
+            if pmap.get_view_str(id) is .Some(pval) && pval.as_object_view() is .Some(po) {
+                let centroid: Vec<f64> = []
+                if po.get_view_str("centroid") is .Some(cv) && cv.as_array_view() is .Some(carr) {
+                    for item in carr {
+                        if item.as_f64() is .Some(x) { centroid.push(x) }
+                    }
+                }
+                if !centroid.is_empty() {
+                    if aligner.metric_weights.is_empty() {
+                        aligner.metric_weights = Vec.filled(centroid.len(), 1.0)
+                    }
+                    let sc: u64 = if po.get_view_str("success_count") is .Some(v) && v.as_i64() is .Some(n) && n > 0 { n.to_u64() } else { 0 }
+                    let fc: u64 = if po.get_view_str("failure_count") is .Some(v) && v.as_i64() is .Some(n) && n > 0 { n.to_u64() } else { 0 }
+                    let mb: f64 = if po.get_view_str("margin_bias") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+                    aligner.prototypes.insert(
+                        id.clone(),
+                        ToolPrototype { centroid: move centroid, success_count: sc, failure_count: fc, margin_bias: mb },
+                    )
+                }
+            }
+        }
+    }
+    if root.get_view_str("token_aliases") is .Some(av) && av.as_object_view() is .Some(amap) {
+        let toks: [str] = amap.keys_view()
+        for i in 0u64..toks.len() {
+            let tok = toks[i]
+            if amap.get_view_str(tok) is .Some(mv) && mv.as_object_view() is .Some(tmap) {
+                let inner: Map<str, AliasStats> = Map.new()
+                let tids: [str] = tmap.keys_view()
+                for j in 0u64..tids.len() {
+                    let tid = tids[j]
+                    if tmap.get_view_str(tid) is .Some(sv) && sv.as_object_view() is .Some(so) {
+                        let pos: f64 = if so.get_view_str("pos") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+                        let neg: f64 = if so.get_view_str("neg") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+                        inner.insert(tid.clone(), AliasStats { pos, neg })
+                    }
+                }
+                aligner.token_aliases.insert(tok.clone(), move inner)
+            }
+        }
+    }
+    aligner
+}
+
+priv fn OnlineToolAligner.weighted_cosine(a: OnlineToolAligner, x: [f64], y: [f64]) -> f64 {
+    let lim = std.num.min(x.len(), std.num.min(y.len(), a.metric_weights.len()))
+    if lim == 0 { return 0.0 }
+    let dot: f64 = 0.0
+    let na: f64 = 0.0
+    let nb: f64 = 0.0
+    for i in 0u64..lim {
+        let w = a.metric_weights[i]
+        let wx = w * x[i]
+        dot += wx * y[i]
+        na += wx * wx
+        nb += y[i] * y[i]
+    }
+    if na <= 1e-12 || nb <= 1e-12 {
+        0.0
+    } else {
+        std.f64.clamp(dot / (std.f64.sqrt(na) * std.f64.sqrt(nb)), -1.0, 1.0)
+    }
+}
+
+priv fn is_generic_alias_stopword(t: str) -> bool {
+    t == "check" || t == "run" || t == "get" || t == "set" || t == "show" || t == "make"
+        || t == "file" || t == "now" || t == "please" || t == "latest" || t == "current"
+        || t == "using" || t == "against" || t == "local" || t == "prod"
+}
+
+test "online aligner learns zero-overlap org jargon and roundtrips json" {
+    let aligner = OnlineToolAligner.new()
+    let jargon_q = "ping shiproom that release is live"
+    let q_terms = tokenize_query_terms(jargon_q)
+    let q_vec = embed_subword_128(std.text.join(q_terms, " "))
+
+    assert aligner.alignment_boost(q_terms.view_of(), q_vec.view_of(), "slack.post_message") == 0.0
+
+    aligner.record_trace("ping shiproom that canary passed", "slack.post_message", true, ["mail.send_email"], EmbedderKind.SubwordHash)
+    aligner.record_trace("ping shiproom with hotfix status", "slack.post_message", true, ["mail.send_email"], EmbedderKind.SubwordHash)
+
+    let boost_pos = aligner.alignment_boost(q_terms.view_of(), q_vec.view_of(), "slack.post_message")
+    let boost_neg = aligner.alignment_boost(q_terms.view_of(), q_vec.view_of(), "mail.send_email")
+    assert boost_pos >= 0.30 && boost_pos > boost_neg + 0.25
+
+    let restored = OnlineToolAligner.from_json(aligner.to_json())?
+    let restored_boost = restored.alignment_boost(q_terms.view_of(), q_vec.view_of(), "slack.post_message")
+    assert std.f64.abs(restored_boost - boost_pos) < 1e-3
+}

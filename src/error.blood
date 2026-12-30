@@ -1,0 +1,62 @@
+namespace bloodytools
+
+/// Typed zero-trap error hierarchy with actionable self-correction hints.
+@derive(Eq)
+pub enum LatticeError {
+    DuplicateTool { id: str }
+    ToolNotFound { id: str }
+    PoisoningDetected { id: str, findings: Vec<str> }
+    RugPullDetected { id: str, pinned_hash: str, live_hash: str }
+    ValidationFailed { tool_id: str, parameter: str, message: str, hint: str }
+    PolicyDenied { tool_id: str, rule: str, reason: str }
+    InformationFlowViolation { tool_id: str, detail: str }
+    MonotonicityViolation { detail: str }
+    WireCommitmentDrift { expected_hash: str, actual_hash: str }
+    ExecutionFailed { tool_id: str, message: str }
+    InvalidConfig { message: str }
+}
+
+pub fn LatticeError.message(e: LatticeError) -> str {
+    match e {
+        .DuplicateTool { id } => "duplicate tool id '$id'",
+        .ToolNotFound { id } => "tool '$id' not found in approved registry",
+        .PoisoningDetected { id, findings } => {
+            let joined = std.text.join(findings, "; ")
+            "tool poisoning detected in '$id': $joined"
+        },
+        .RugPullDetected { id, pinned_hash, live_hash } =>
+            "rug-pull schema drift in '$id': pinned $pinned_hash != live $live_hash",
+        .ValidationFailed { tool_id, parameter, message, hint } =>
+            "invalid argument '$parameter' for '$tool_id': $message (hint: $hint)",
+        .PolicyDenied { tool_id, rule, reason } =>
+            "policy '$rule' denied '$tool_id': $reason",
+        .InformationFlowViolation { tool_id, detail } =>
+            "IFC security violation on '$tool_id': $detail",
+        .MonotonicityViolation { detail } =>
+            "monotonic policy violation: $detail",
+        .WireCommitmentDrift { expected_hash, actual_hash } =>
+            "wire prefix drift: expected $expected_hash, got $actual_hash",
+        .ExecutionFailed { tool_id, message } =>
+            "execution failed for '$tool_id': $message",
+        .InvalidConfig { message } => "invalid configuration: $message",
+    }
+}
+
+impl std.Show for LatticeError {
+    fn show(e: LatticeError, mut s: str) {
+        s.push(e.message())
+    }
+}
+
+test "lattice error formats actionable diagnostics" {
+    let e = LatticeError.ValidationFailed {
+        tool_id: "fs.read_file",
+        parameter: "path",
+        message: "path traversal forbidden",
+        hint: "use path inside /workspace",
+    }
+    let s = "$e"
+    assert s.contains("fs.read_file")
+    assert s.contains("path traversal")
+    assert s.contains("hint:")
+}

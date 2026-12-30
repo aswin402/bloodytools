@@ -1,0 +1,349 @@
+namespace bloodytools
+
+// Layer 4b: Two-Plane KV-Cache-Stable Wire Commitment & Event-Sourced Append-Only
+// Session Log (`surfaceOp` projection + directional truncation + turn-scoped reasoning retention).
+
+/// Plane 0: Immutable Turn-1 prompt & core-tool wire commitment (SHA-256 pinned).
+pub struct WireCommitment {
+    pub static_prefix: str
+    pub prefix_hash: str
+    pub prefix_tokens: u64
+    pub committed_tool_ids: Vec<str>
+}
+
+pub fn WireCommitment.commit(
+    system_prompt: str,
+    core_tools: [ToolDescriptor],
+    opts: CompileOptions,
+) -> WireCommitment {
+    let sorted: Vec<ToolDescriptor> = Vec.with_capacity(core_tools.len())
+    for i in 0u64..core_tools.len() { sorted.push(core_tools[i].clone()) }
+    sorted.sort_by { a, b => a.id.cmp(b.id) }
+
+    let lines: Vec<str> = Vec.with_capacity(sorted.len() + 6)
+    lines.push(system_prompt.trim())
+    lines.push("--- IMMUTABLE CORE TOOLS (PLANE 0) ---")
+    let ids: Vec<str> = Vec.with_capacity(sorted.len())
+    for t in sorted {
+        let compiled = compile_tool(t, opts)
+        lines.push(compiled.compact_wire.clone())
+        ids.push(t.id.clone())
+    }
+    lines.push("lattice.discover(query:str,domain?:str)->ToolSet # Search deferred catalog on demand")
+    lines.push("lattice.inspect(tool_id:str)->Schema # Fetch full schema & examples for deferred tool")
+    lines.push("lattice.exec(script:str)->Summary # Run sandboxed multi-tool batch script (Code Mode)")
+
+    let static_prefix = std.text.join(lines, "\n")
+    let prefix_hash = sha256_hex(static_prefix)
+    let prefix_tokens = estimate_tokens(static_prefix)
+    WireCommitment {
+        static_prefix: move static_prefix,
+        prefix_hash: move prefix_hash,
+        prefix_tokens,
+        committed_tool_ids: move ids,
+    }
+}
+
+pub fn WireCommitment.verify_prefix(c: WireCommitment, candidate_prefix: str) fails { LatticeError } {
+    let actual_hash = sha256_hex(candidate_prefix)
+    if actual_hash != c.prefix_hash {
+        fail LatticeError.WireCommitmentDrift {
+            expected_hash: c.prefix_hash.clone(),
+            actual_hash,
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TruncationStrategy {
+    HeadPagination
+    TailErrors
+    MiddleOut
+}
+
+pub struct TruncatedOutput {
+    pub model_view: str
+    pub was_truncated: bool
+    pub raw_chars: u64
+    pub model_chars: u64
+    pub spill_handle: Option<str>
+}
+
+/// Truncates `raw` directionally on valid UTF-8 boundaries while keeping a lossless pointer.
+pub fn truncate_output(
+    raw: str,
+    max_chars: u64,
+    strategy: TruncationStrategy,
+    spill_handle: str,
+) -> TruncatedOutput {
+    let raw_len = raw.len()
+    if raw_len <= max_chars || max_chars < 64 {
+        return TruncatedOutput {
+            model_view: raw.clone(),
+            was_truncated: false,
+            raw_chars: raw_len,
+            model_chars: raw_len,
+            spill_handle: .None,
+        }
+    }
+
+    let marker = "\n... [truncated $raw_len bytes -> full raw output preserved in $spill_handle; inspect via lattice.inspect or targeted read] ...\n"
+    let keep: u64 = if max_chars > marker.len() {
+        std.num.max(max_chars - marker.len(), 32u64)
+    } else {
+        32u64
+    }
+
+    let model_view: str = match strategy {
+        .HeadPagination => {
+            let cut = raw.floor_char_boundary(std.num.min(keep, raw_len))
+            let head: view str = raw[0..cut]
+            "${head}${marker}"
+        },
+        .TailErrors => {
+            let skip = if raw_len > keep { raw_len - keep } else { 0 }
+            let start = ceil_char_boundary(raw, skip)
+            let tail: view str = raw[start..raw_len]
+            "${marker}${tail}"
+        },
+        .MiddleOut => {
+            let head_len = (keep * 2) / 3
+            let tail_len = if keep > head_len { keep - head_len } else { 0 }
+            let h_cut = raw.floor_char_boundary(std.num.min(head_len, raw_len))
+            let t_skip = if raw_len > tail_len { raw_len - tail_len } else { 0 }
+            let t_start = ceil_char_boundary(raw, t_skip)
+            let head: view str = raw[0..h_cut]
+            let tail: view str = raw[t_start..raw_len]
+            "${head}${marker}${tail}"
+        },
+    }
+
+    let model_chars = model_view.len()
+    TruncatedOutput {
+        model_view: move model_view,
+        was_truncated: true,
+        raw_chars: raw_len,
+        model_chars,
+        spill_handle: .Some(spill_handle.clone()),
+    }
+}
+
+priv fn ceil_char_boundary(s: str, idx: u64) -> u64 {
+    let i = idx
+    while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+    i
+}
+
+@derive(Copy, Eq)
+pub enum SurfaceOp {
+    Append
+    Replace { start_seq: u64, end_seq: u64 }
+}
+
+pub enum EventPayload {
+    UserTurn { turn_id: u64, text: str }
+    WorkingSetDelta { turn_id: u64, rendered_tools: str }
+    AssistantReasoning { turn_id: u64, thought: str }
+    ToolCall { turn_id: u64, tool_id: str, canonical_args: str }
+    ToolResult {
+        turn_id: u64
+        tool_id: str
+        model_view: str
+        raw_payload: str
+        is_error: bool
+    }
+    CompactionCheckpoint { summary: str }
+}
+
+pub struct SessionEvent {
+    pub seq: u64
+    pub surface_op: SurfaceOp
+    pub payload: EventPayload
+}
+
+pub struct ProjectedPrompt {
+    pub prefix_hash: str
+    pub full_prompt: str
+    pub total_tokens: u64
+    pub prefix_tokens: u64
+    pub pruned_reasoning_blocks: u64
+    pub compacted_events: u64
+}
+
+/// Immutable append-only session event log with pure `surfaceOp` projection
+/// and KV-cache prefix-hit telemetry.
+pub struct SessionEventLog {
+    pub commitment: WireCommitment
+    events: Vec<SessionEvent>
+    next_seq: u64
+    last_projected_prefix: Option<str>
+    pub total_turns_projected: u64
+    pub cache_prefix_hits: u64
+}
+
+pub fn SessionEventLog.new(move commitment: WireCommitment) -> SessionEventLog {
+    SessionEventLog {
+        commitment,
+        events: [],
+        next_seq: 1,
+        last_projected_prefix: .None,
+        total_turns_projected: 0,
+        cache_prefix_hits: 0,
+    }
+}
+
+pub fn SessionEventLog.append(mut log: SessionEventLog, move payload: EventPayload) -> u64 {
+    let seq = log.next_seq
+    log.next_seq += 1
+    log.events.push(SessionEvent {
+        seq,
+        surface_op: SurfaceOp.Append,
+        payload,
+    })
+    seq
+}
+
+pub fn SessionEventLog.emit_compaction_checkpoint(
+    mut log: SessionEventLog,
+    start_seq: u64,
+    end_seq: u64,
+    summary: str,
+) -> u64 fails { LatticeError } {
+    if summary.trim().is_empty() {
+        fail LatticeError.InvalidConfig { message: "rejected empty/incomplete compaction checkpoint" }
+    }
+    let seq = log.next_seq
+    log.next_seq += 1
+    log.events.push(SessionEvent {
+        seq,
+        surface_op: SurfaceOp.Replace { start_seq, end_seq },
+        payload: EventPayload.CompactionCheckpoint { summary: summary.clone() },
+    })
+    seq
+}
+
+pub fn SessionEventLog.query_raw_tool_output(log: SessionEventLog, seq: u64) -> Option<str> {
+    for ev in log.events {
+        if ev.seq == seq {
+            if ev.payload is .ToolResult { raw_payload, .. } {
+                return .Some(raw_payload.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn SessionEventLog.raw_event_count(log: SessionEventLog) -> u64 {
+    log.events.len()
+}
+
+pub fn SessionEventLog.project_surface(mut log: SessionEventLog, active_turn_id: u64) -> ProjectedPrompt {
+    let masked_seqs: Set<u64> = Set.new()
+    let has_replace = false
+    for ev in log.events {
+        if ev.surface_op is .Replace { start_seq, end_seq } {
+            has_replace = true
+            let s = start_seq
+            while s <= end_seq {
+                let _ = masked_seqs.insert(s)
+                s += 1
+            }
+        }
+    }
+
+    let parts: Vec<str> = Vec.with_capacity(log.events.len() + 1)
+    parts.push(log.commitment.static_prefix.clone())
+
+    let pruned_reasoning_blocks: u64 = 0
+    let compacted_events: u64 = 0
+
+    for ev in log.events {
+        if masked_seqs.contains(ev.seq) {
+            compacted_events += 1
+            continue
+        }
+        match ev.payload {
+            .UserTurn { turn_id, text } => parts.push("[USER turn=$turn_id] $text"),
+            .WorkingSetDelta { turn_id, rendered_tools } => parts.push("[WORKING_SET turn=$turn_id]\n$rendered_tools"),
+            .AssistantReasoning { turn_id, thought } => {
+                if turn_id == active_turn_id {
+                    parts.push("<think>$thought</think>")
+                } else {
+                    pruned_reasoning_blocks += 1
+                }
+            },
+            .ToolCall { tool_id, canonical_args, .. } => parts.push("[TOOL_CALL $tool_id] $canonical_args"),
+            .ToolResult { tool_id, model_view, is_error, .. } => {
+                let tag = if is_error { "TOOL_ERROR" } else { "TOOL_RESULT" }
+                parts.push("[$tag $tool_id] $model_view")
+            },
+            .CompactionCheckpoint { summary } => parts.push("[CHECKPOINT] $summary"),
+        }
+    }
+
+    let full_prompt = std.text.join(parts, "\n")
+    let total_tokens = estimate_tokens(full_prompt)
+
+    log.total_turns_projected += 1
+    let prefix_hit = match log.last_projected_prefix {
+        .None => true,
+        .Some(prev) => full_prompt.starts_with(log.commitment.static_prefix)
+            && (full_prompt.starts_with(prev) || has_replace),
+    }
+    if prefix_hit {
+        log.cache_prefix_hits += 1
+    }
+    log.last_projected_prefix = .Some(log.commitment.static_prefix.clone())
+
+    ProjectedPrompt {
+        prefix_hash: log.commitment.prefix_hash.clone(),
+        full_prompt: move full_prompt,
+        total_tokens,
+        prefix_tokens: log.commitment.prefix_tokens,
+        pruned_reasoning_blocks,
+        compacted_events,
+    }
+}
+
+pub fn SessionEventLog.kv_cache_hit_rate(log: SessionEventLog) -> f64 {
+    if log.total_turns_projected == 0 {
+        1.0
+    } else {
+        log.cache_prefix_hits.to_f64() / log.total_turns_projected.to_f64()
+    }
+}
+
+test "wire commitment preserves kv cache and prunes old turn reasoning losslessly" {
+    let core = ToolDescriptor.new(
+        "fs", "read", "1.0.0", "Read workspace file",
+        [ParamSpec.required_param("path", ParamType.Str, "Path")],
+        "Text", ToolAnnotations.read_only_local(), ToolSource.Native,
+    )
+    let commit = WireCommitment.commit("You are an agent.", [move core], CompileOptions.default_options())
+    let log = SessionEventLog.new(move commit)
+
+    let _ = log.append(EventPayload.UserTurn { turn_id: 1, text: "Fix bug" })
+    let _ = log.append(EventPayload.AssistantReasoning { turn_id: 1, thought: "Step 1 trace" })
+    let raw_big = std.text.repeat("x", 5000)
+    let trunc = truncate_output(raw_big, 200, TruncationStrategy.TailErrors, "$$log_seq_3")
+    assert trunc.was_truncated
+    let seq = log.append(EventPayload.ToolResult {
+        turn_id: 1,
+        tool_id: "shell.test",
+        model_view: trunc.model_view,
+        raw_payload: raw_big.clone(),
+        is_error: false,
+    })
+
+    let p1 = log.project_surface(1)
+    assert p1.full_prompt.contains("Step 1 trace")
+    assert p1.pruned_reasoning_blocks == 0
+
+    let _ = log.append(EventPayload.UserTurn { turn_id: 2, text: "Now commit" })
+    let p2 = log.project_surface(2)
+    assert !p2.full_prompt.contains("Step 1 trace")
+    assert p2.pruned_reasoning_blocks == 1
+    assert log.query_raw_tool_output(seq) == .Some(raw_big)
+    assert std.f64.abs(log.kv_cache_hit_rate() - 1.0) < 1e-9
+}

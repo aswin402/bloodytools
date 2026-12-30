@@ -1,0 +1,233 @@
+namespace bloodytools
+
+// Layer 6a: Markov-Driven Speculative Read-Only Prefetch Cache with
+// 6-Point Safety Gate & O(1) Write-Epoch Coherence Invalidation.
+
+@derive(Copy)
+pub struct PrefetchConfig {
+    pub ttl_ms: u64
+    pub max_entries: u64
+    pub min_markov_prior: f64
+}
+
+pub fn PrefetchConfig.default_config() -> PrefetchConfig {
+    PrefetchConfig {
+        ttl_ms: 15000,
+        max_entries: 64,
+        min_markov_prior: 0.30,
+    }
+}
+
+priv struct CachedPrefetchEntry {
+    value: JsonValue
+    epoch: u64
+    exec_ms: f64
+    created_ns: u64
+}
+
+@derive(Copy)
+pub struct PrefetchStats {
+    pub hits: u64
+    pub misses: u64
+    pub prefetched: u64
+    pub invalidations: u64
+    pub discarded_stale_inflight: u64
+    pub rejected_unsafe: u64
+    pub latency_saved_ms: f64
+}
+
+pub fn PrefetchStats.default_stats() -> PrefetchStats {
+    PrefetchStats {
+        hits: 0, misses: 0, prefetched: 0, invalidations: 0,
+        discarded_stale_inflight: 0, rejected_unsafe: 0, latency_saved_ms: 0.0,
+    }
+}
+
+pub fn PrefetchStats.to_json_value(s: PrefetchStats) -> JsonValue {
+    let m: Map<str, JsonValue> = Map.new()
+    m.insert("hits", JsonValue.Int(s.hits.to_i64()))
+    m.insert("misses", JsonValue.Int(s.misses.to_i64()))
+    m.insert("prefetched", JsonValue.Int(s.prefetched.to_i64()))
+    m.insert("invalidations", JsonValue.Int(s.invalidations.to_i64()))
+    m.insert("discarded_stale_inflight", JsonValue.Int(s.discarded_stale_inflight.to_i64()))
+    m.insert("rejected_unsafe", JsonValue.Int(s.rejected_unsafe.to_i64()))
+    m.insert("latency_saved_ms", JsonValue.Float(std.f64.round(s.latency_saved_ms * 100.0) / 100.0))
+    JsonValue.Object(move m)
+}
+
+/// Strict 6-point safety gate for speculative read-only prefetching.
+pub fn is_speculatively_safe(
+    tool: ToolDescriptor,
+    args: Map<str, JsonValue>,
+    graph: ToolTransitionGraph,
+    policy: PolicyEngine,
+) -> Option<str> {
+    if !tool.annotations.read_only { return .Some("tool is not read_only") }
+    if !tool.annotations.idempotent { return .Some("tool is not idempotent") }
+    if tool.annotations.destructive { return .Some("tool is marked destructive") }
+    if tool.annotations.output_confidentiality == Confidentiality.Secret {
+        return .Some("tool outputs Secret confidentiality data")
+    }
+    if graph.is_circuit_open(tool.id) { return .Some("circuit breaker is open") }
+    if !(policy.evaluate(tool, args) is .Allow) {
+        return .Some("policy does not unconditionally Allow tool call")
+    }
+    .None
+}
+
+/// TTL-bounded, write-epoch-coherent speculative read-only prefetch cache.
+pub struct SpeculativePrefetchCache {
+    config: PrefetchConfig
+    write_epoch: u64
+    entries: std.OrderedMap<str, CachedPrefetchEntry>
+    pub stats: PrefetchStats
+}
+
+pub fn SpeculativePrefetchCache.new(config: PrefetchConfig) -> SpeculativePrefetchCache {
+    SpeculativePrefetchCache {
+        config,
+        write_epoch: 1,
+        entries: std.OrderedMap.new(),
+        stats: PrefetchStats.default_stats(),
+    }
+}
+
+pub fn SpeculativePrefetchCache.default_cache() -> SpeculativePrefetchCache {
+    SpeculativePrefetchCache.new(PrefetchConfig.default_config())
+}
+
+pub fn SpeculativePrefetchCache.write_epoch(c: SpeculativePrefetchCache) -> u64 {
+    c.write_epoch
+}
+
+/// Advances `write_epoch` on any mutating (`!read_only`) tool call,
+/// instantly invalidating all stale cached reads in O(1).
+pub fn SpeculativePrefetchCache.on_write_mutation(mut c: SpeculativePrefetchCache) {
+    c.write_epoch += 1
+    if !c.entries.is_empty() {
+        c.stats.invalidations += c.entries.len()
+        c.entries.clear()
+    }
+}
+
+pub fn SpeculativePrefetchCache.predict_candidates(
+    c: SpeculativePrefetchCache,
+    prev_tool: str,
+    graph: ToolTransitionGraph,
+    registry: ToolRegistry,
+    max_k: u64,
+) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    let succs = graph.top_successors(prev_tool, max_k * 2)
+    for pair in succs {
+        if pair.1 < c.config.min_markov_prior { continue }
+        let .Some(desc) = registry.get_view(pair.0) else { continue }
+        if desc.annotations.read_only
+            && desc.annotations.idempotent
+            && !desc.annotations.destructive
+            && desc.annotations.output_confidentiality != Confidentiality.Secret
+            && !graph.is_circuit_open(desc.id)
+        {
+            out.push((pair.0.clone(), pair.1))
+            if out.len() >= max_k { break }
+        }
+    }
+    out
+}
+
+/// Stores a speculative read result ONLY if `expected_epoch == self.write_epoch`.
+pub fn SpeculativePrefetchCache.store_if_current(
+    mut c: SpeculativePrefetchCache,
+    tool_id: str,
+    canonical_args: Map<str, JsonValue>,
+    expected_epoch: u64,
+    move value: JsonValue,
+    exec_ms: f64,
+) -> bool {
+    if expected_epoch != c.write_epoch {
+        c.stats.discarded_stale_inflight += 1
+        return false
+    }
+    if c.entries.len() >= c.config.max_entries {
+        if c.entries.key_view_at(0) is .Some(oldest) {
+            let k = oldest.to_owned()
+            let _ = c.entries.remove(k)
+        }
+    }
+    let key = compute_args_hash(tool_id, canonical_args)
+    c.entries.insert(
+        move key,
+        CachedPrefetchEntry {
+            value,
+            epoch: expected_epoch,
+            exec_ms,
+            created_ns: std.perf.now_ns(),
+        },
+    )
+    c.stats.prefetched += 1
+    true
+}
+
+/// Consumes and returns a fresh cached value if its epoch matches and TTL has not expired.
+pub fn SpeculativePrefetchCache.take_if_fresh(
+    mut c: SpeculativePrefetchCache,
+    tool_id: str,
+    canonical_args: Map<str, JsonValue>,
+) -> Option<(JsonValue, f64)> {
+    let key = compute_args_hash(tool_id, canonical_args)
+    let .Some(entry) = c.entries.remove(key) else {
+        c.stats.misses += 1
+        return .None
+    }
+    let now_ns = std.perf.now_ns()
+    let elapsed_ms: u64 = if now_ns >= entry.created_ns {
+        (now_ns - entry.created_ns) / 1_000_000u64
+    } else {
+        0
+    }
+    if entry.epoch != c.write_epoch || elapsed_ms > c.config.ttl_ms {
+        c.stats.invalidations += 1
+        c.stats.misses += 1
+        return .None
+    }
+    c.stats.hits += 1
+    c.stats.latency_saved_ms += entry.exec_ms
+    .Some((entry.value, entry.exec_ms))
+}
+
+pub fn SpeculativePrefetchCache.record_rejected_unsafe(mut c: SpeculativePrefetchCache) {
+    c.stats.rejected_unsafe += 1
+}
+
+pub fn SpeculativePrefetchCache.len(c: SpeculativePrefetchCache) -> u64 { c.entries.len() }
+
+test "prefetch 6-point safety gate and write-epoch coherence prevent stale reads" {
+    let graph = ToolTransitionGraph.new()
+    for _ in 0u64..5u64 { graph.record_outcome(.Some("code.grep"), "fs.read_file", true) }
+    let policy = PolicyEngine.new([], Set.new())
+
+    let safe_read = ToolDescriptor.new(
+        "fs", "read_file", "1.0.0", "Read file",
+        [ParamSpec.required_param("path", ParamType.Str, "Path")],
+        "Text", ToolAnnotations.read_only_local(), ToolSource.Native,
+    )
+    let secret_ann = ToolAnnotations.read_only_local()
+    secret_ann.output_confidentiality = Confidentiality.Secret
+    let secret_read = ToolDescriptor.new("vault", "read_secret", "1.0.0", "Read secret", [], "Secret", move secret_ann, ToolSource.Native)
+    let mutating = ToolDescriptor.new("fs", "write_file", "1.0.0", "Write file", [], "Ok", ToolAnnotations.mutating_local(), ToolSource.Native)
+
+    let args: Map<str, JsonValue> = Map.new()
+    args.insert("path", JsonValue.Str("src/lib.blood"))
+
+    assert is_speculatively_safe(safe_read, args, graph, policy).is_none()
+    assert is_speculatively_safe(secret_read, Map.new(), graph, policy).is_some()
+    assert is_speculatively_safe(mutating, Map.new(), graph, policy).is_some()
+
+    let cache = SpeculativePrefetchCache.default_cache()
+    let ep = cache.write_epoch()
+    assert cache.store_if_current("fs.read_file", args, ep, JsonValue.Str("v1"), 35.0)
+    cache.on_write_mutation()
+    assert cache.take_if_fresh("fs.read_file", args).is_none()
+    assert !cache.store_if_current("fs.read_file", args, ep, JsonValue.Str("stale"), 35.0)
+    assert cache.stats.discarded_stale_inflight == 1
+}

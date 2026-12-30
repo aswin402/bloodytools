@@ -1,0 +1,515 @@
+namespace bloodytools
+
+// Declarative Multi-Backend Federation (`tool-lattice.json`) & Live Upstream Proxy.
+// Unifies heterogeneous external tool backends behind a single zero-trust `ToolLattice` gateway:
+// - Live OS subprocess MCP `stdio` servers (`McpStdioClient`, linearly owned!)
+// - Live remote MCP `2025-03-26` Streamable HTTP servers (`McpStreamableHttpClient`)
+// - Live Proxy-Free UTCP discovery endpoints & direct HTTP/CLI executors (`UtcpExecutor`)
+// - Local `SKILL.md` progressive disclosure directories (`SkillCatalog`)
+// - Config-driven monotonic `PolicyEngine` rules (`Deny > Ask > Allow`, optional freeze)
+// - Tamper-evident SHA-256 hash-chained JSONL `AuditLog` + OTLP telemetry
+
+pub struct McpStdioBackendConfig {
+    pub alias: str
+    pub command: str
+    pub args: Vec<str>
+}
+
+pub struct McpHttpBackendConfig {
+    pub alias: str
+    pub url: str
+}
+
+pub struct UtcpBackendConfig {
+    pub alias: str
+    pub discovery_url: str
+}
+
+pub struct FederationConfig {
+    pub workspace: str
+    pub bind: str
+    pub embedder: str
+    pub audit_log: Option<str>
+    pub otlp_endpoint: Option<str>
+    pub catalog_size: u64
+    pub skills_dirs: Vec<str>
+    pub world_predicates: Vec<str>
+    pub granted_scopes: Vec<str>
+    pub freeze_policy: bool
+    pub policy_rules: Vec<PolicyRule>
+    pub mcp_stdio: Vec<McpStdioBackendConfig>
+    pub mcp_http: Vec<McpHttpBackendConfig>
+    pub utcp: Vec<UtcpBackendConfig>
+}
+
+pub fn FederationConfig.default_config() -> FederationConfig {
+    FederationConfig {
+        workspace: ".",
+        bind: "127.0.0.1:8787",
+        embedder: "semantic_concept",
+        audit_log: .None,
+        otlp_endpoint: .None,
+        catalog_size: 0,
+        skills_dirs: [],
+        world_predicates: [],
+        granted_scopes: [],
+        freeze_policy: true,
+        policy_rules: [],
+        mcp_stdio: [],
+        mcp_http: [],
+        utcp: [],
+    }
+}
+
+pub fn FederationConfig.from_file(path: str) -> FederationConfig needs { std.sys.Fs } fails { LatticeError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail LatticeError.InvalidConfig { message: "failed to read config '${path}'" },
+        std.Malformed { .. } => fail LatticeError.InvalidConfig { message: "config '${path}' is not valid UTF-8" },
+    }
+    FederationConfig.from_json(raw)?
+}
+
+pub fn FederationConfig.from_json(json_text: str) -> FederationConfig fails { LatticeError } {
+    let parsed = parse_json(json_text)?
+    let .Some(root) = parsed.as_object_view() else {
+        fail LatticeError.InvalidConfig { message: "federation config must be a JSON object" }
+    }
+
+    let cfg = FederationConfig.default_config()
+    if root.get_view_str("workspace") is .Some(v) && v.as_str() is .Some(s) { cfg.workspace = s.clone() }
+    if root.get_view_str("bind") is .Some(v) && v.as_str() is .Some(s) { cfg.bind = s.clone() }
+    if root.get_view_str("embedder") is .Some(v) && v.as_str() is .Some(s) { cfg.embedder = s.clone() }
+    if root.get_view_str("audit_log") is .Some(v) && v.as_str() is .Some(s) && !s.is_empty() { cfg.audit_log = .Some(s.clone()) }
+    if root.get_view_str("otlp_endpoint") is .Some(v) && v.as_str() is .Some(s) && !s.is_empty() { cfg.otlp_endpoint = .Some(s.clone()) }
+    if root.get_view_str("catalog_size") is .Some(v) && v.as_i64() is .Some(n) && n > 0 { cfg.catalog_size = n.to_u64() }
+    if root.get_view_str("freeze_policy") is .Some(v) && v.as_bool() is .Some(b) { cfg.freeze_policy = b }
+
+    cfg.skills_dirs = extract_cfg_str_array(root.get_view_str("skills_dirs"))
+    cfg.world_predicates = extract_cfg_str_array(root.get_view_str("world_predicates"))
+    cfg.granted_scopes = extract_cfg_str_array(root.get_view_str("granted_scopes"))
+
+    if root.get_view_str("policy_rules") is .Some(rv) && rv.as_array_view() is .Some(rules) {
+        for r in rules {
+            if r.as_object_view() is .Some(obj) {
+                cfg.policy_rules.push(parse_cfg_policy_rule(obj))
+            }
+        }
+    }
+
+    if root.get_view_str("mcp_stdio") is .Some(mv) && mv.as_array_view() is .Some(arr) {
+        for item in arr {
+            if item.as_object_view() is .Some(obj) {
+                let alias: str = if obj.get_view_str("alias") is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { "mcp_stdio" }
+                let .Some(cv) = obj.get_view_str("command") else {
+                    fail LatticeError.InvalidConfig { message: "mcp_stdio backend '${alias}' missing 'command'" }
+                }
+                let .Some(command) = cv.as_str() else {
+                    fail LatticeError.InvalidConfig { message: "mcp_stdio backend '${alias}' command must be string" }
+                }
+                let args = extract_cfg_str_array(obj.get_view_str("args"))
+                cfg.mcp_stdio.push(McpStdioBackendConfig { alias: move alias, command: command.clone(), args: move args })
+            }
+        }
+    }
+
+    if root.get_view_str("mcp_http") is .Some(mv) && mv.as_array_view() is .Some(arr) {
+        for item in arr {
+            if item.as_object_view() is .Some(obj) {
+                let alias: str = if obj.get_view_str("alias") is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { "mcp_http" }
+                let .Some(uv) = obj.get_view_str("url") else {
+                    fail LatticeError.InvalidConfig { message: "mcp_http backend '${alias}' missing 'url'" }
+                }
+                let .Some(url) = uv.as_str() else {
+                    fail LatticeError.InvalidConfig { message: "mcp_http backend '${alias}' url must be string" }
+                }
+                cfg.mcp_http.push(McpHttpBackendConfig { alias: move alias, url: url.clone() })
+            }
+        }
+    }
+
+    if root.get_view_str("utcp") is .Some(mv) && mv.as_array_view() is .Some(arr) {
+        for item in arr {
+            if item.as_object_view() is .Some(obj) {
+                let alias: str = if obj.get_view_str("alias") is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { "utcp" }
+                let .Some(uv) = obj.get_view_str("discovery_url") else {
+                    fail LatticeError.InvalidConfig { message: "utcp backend '${alias}' missing 'discovery_url'" }
+                }
+                let .Some(url) = uv.as_str() else {
+                    fail LatticeError.InvalidConfig { message: "utcp backend '${alias}' discovery_url must be string" }
+                }
+                cfg.utcp.push(UtcpBackendConfig { alias: move alias, discovery_url: url.clone() })
+            }
+        }
+    }
+
+    cfg
+}
+
+priv fn extract_cfg_str_array(val: Option<view JsonValue>) -> Vec<str> {
+    let out: Vec<str> = []
+    if val is .Some(v) && v.as_array_view() is .Some(arr) {
+        for item in arr {
+            if item.as_str() is .Some(s) { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+priv fn parse_cfg_policy_rule(obj: Map<str, JsonValue>) -> PolicyRule {
+    let name: str = if obj.get_view_str("name") is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { "config-rule" }
+    let tool_pattern: str = if obj.get_view_str("tool_pattern") is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { "*" }
+    let eff_str = to_ascii_lower(if obj.get_view_str("effect") is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { "deny" })
+    let effect = if eff_str == "allow" { PolicyEffect.Allow } else if eff_str == "ask" { PolicyEffect.Ask } else { PolicyEffect.Deny }
+    let reason: str = if obj.get_view_str("reason") is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { "configured policy rule" }
+
+    let param_name: Option<str> = .None
+    let param_predicate: Option<ArgPredicate> = .None
+    if obj.get_view_str("param") is .Some(pv) && pv.as_str() is .Some(pname) {
+        if obj.get_view_str("forbid_substrings") is .Some(subs) {
+            param_name = .Some(pname.clone())
+            param_predicate = .Some(ArgPredicate.ForbidSubstrings(extract_cfg_str_array(.Some(subs))))
+        } else if obj.get_view_str("path_prefix_allow") is .Some(prefs) {
+            param_name = .Some(pname.clone())
+            param_predicate = .Some(ArgPredicate.PathPrefixAllow(extract_cfg_str_array(.Some(prefs))))
+        } else if obj.get_view_str("max_int") is .Some(mv) && mv.as_i64() is .Some(max_v) {
+            param_name = .Some(pname.clone())
+            param_predicate = .Some(ArgPredicate.MaxInt(max_v))
+        } else if obj.get_view_str("domain_suffix_allow") is .Some(doms) {
+            param_name = .Some(pname.clone())
+            param_predicate = .Some(ArgPredicate.DomainSuffixAllow(extract_cfg_str_array(.Some(doms))))
+        }
+    }
+
+    PolicyRule {
+        name: move name,
+        tool_pattern: move tool_pattern,
+        param_name: move param_name,
+        param_predicate: move param_predicate,
+        effect,
+        reason: move reason,
+    }
+}
+
+priv enum BackendRoute {
+    McpStdio(u64)
+    McpHttp(u64)
+    Utcp(str)
+}
+
+pub struct FederationSyncSummary {
+    pub registered: u64
+    pub unchanged: u64
+    pub poisoned: u64
+    pub rug_pulls: u64
+    pub skills_approved: u64
+    pub skills_quarantined: u64
+    pub backends_synced: Vec<str>
+}
+
+pub fn FederationSyncSummary.empty() -> FederationSyncSummary {
+    FederationSyncSummary {
+        registered: 0, unchanged: 0, poisoned: 0, rug_pulls: 0,
+        skills_approved: 0, skills_quarantined: 0, backends_synced: [],
+    }
+}
+
+pub fn FederationSyncSummary.to_json_value(s: FederationSyncSummary) -> JsonValue {
+    let m: Map<str, JsonValue> = Map.new()
+    m.insert("registered", JsonValue.Int(s.registered.to_i64()))
+    m.insert("unchanged", JsonValue.Int(s.unchanged.to_i64()))
+    m.insert("poisoned", JsonValue.Int(s.poisoned.to_i64()))
+    m.insert("rug_pulls", JsonValue.Int(s.rug_pulls.to_i64()))
+    m.insert("skills_approved", JsonValue.Int(s.skills_approved.to_i64()))
+    m.insert("skills_quarantined", JsonValue.Int(s.skills_quarantined.to_i64()))
+    let bs: Vec<JsonValue> = []
+    for b in s.backends_synced { bs.push(JsonValue.Str(b.clone())) }
+    m.insert("backends_synced", JsonValue.Array(move bs))
+    JsonValue.Object(move m)
+}
+
+/// Live connection pool & route table connecting heterogeneous upstream MCP & UTCP servers.
+/// Structurally linear because `mcp_stdio_clients` owns live `McpStdioClient` child processes;
+/// call `FederatedHub.close(move hub)` to reap every child process with zero zombies!
+pub struct FederatedHub {
+    mcp_stdio_aliases: Vec<str>
+    mcp_stdio_clients: Vec<McpStdioClient>
+    mcp_http_aliases: Vec<str>
+    mcp_http_clients: Vec<McpStreamableHttpClient>
+    utcp_executors: Map<str, UtcpExecutor>
+    utcp_urls: Map<str, str>
+    skills_dirs: Vec<str>
+    routes: Map<str, BackendRoute>
+}
+
+pub fn FederatedHub.new(move skills_dirs: Vec<str>) -> FederatedHub {
+    FederatedHub {
+        mcp_stdio_aliases: [],
+        mcp_stdio_clients: Vec.new_linear(),
+        mcp_http_aliases: [],
+        mcp_http_clients: [],
+        utcp_executors: Map.new(),
+        utcp_urls: Map.new(),
+        skills_dirs: move skills_dirs,
+        routes: Map.new(),
+    }
+}
+
+pub fn FederatedHub.close(move hub: FederatedHub) needs { std.sys.Process } {
+    let FederatedHub { mcp_stdio_clients, .. } = hub
+    Vec.drain_with(move mcp_stdio_clients) { move client =>
+        client.close()
+    }
+}
+
+pub fn FederatedHub.dispatch(
+    mut hub: FederatedHub,
+    req: ToolCallRequest,
+) -> Result<JsonValue, LatticeError> needs { std.sys.Net, std.sys.Process } {
+    let route_opt: Option<BackendRoute> = if hub.routes.get_view_str(req.tool_id) is .Some(rv) {
+        .Some(rv.to_owned())
+    } else {
+        .None
+    }
+    let .Some(route) = route_opt else {
+        return default_mock_dispatch(req)
+    }
+    match route {
+        .McpStdio(idx) => {
+            if idx >= hub.mcp_stdio_clients.len() {
+                return .Err(LatticeError.ExecutionFailed { tool_id: req.tool_id.clone(), message: "mcp_stdio backend missing" })
+            }
+            try hub.mcp_stdio_clients[idx].call_tool(req.tool_id, req.args)
+        },
+        .McpHttp(idx) => {
+            if idx >= hub.mcp_http_clients.len() {
+                return .Err(LatticeError.ExecutionFailed { tool_id: req.tool_id.clone(), message: "mcp_http backend missing" })
+            }
+            try hub.mcp_http_clients[idx].call_tool(req.tool_id, req.args)
+        },
+        .Utcp(alias) => {
+            let .Some(exec_v) = hub.utcp_executors.get_view_str(alias) else {
+                return .Err(LatticeError.ExecutionFailed { tool_id: req.tool_id.clone(), message: "utcp backend '${alias}' unavailable" })
+            }
+            match try exec_v.call(req.tool_id, req.args) {
+                .Ok((val, _)) => .Ok(move val),
+                .Err(e) => .Err(move e),
+            }
+        },
+    }
+}
+
+priv fn apply_sync_report(
+    mut hub: FederatedHub,
+    backend_label: str,
+    route: BackendRoute,
+    rep: ProtocolSyncReport,
+    mut summary: FederationSyncSummary,
+    mut audit: AuditLog,
+) {
+    summary.registered += rep.registered.len()
+    summary.unchanged += rep.unchanged.len()
+    summary.poisoned += rep.quarantined_poisoned.len()
+    summary.rug_pulls += rep.quarantined_rug_pulls.len()
+    summary.backends_synced.push(backend_label.clone())
+
+    for id in rep.registered {
+        hub.routes.insert(id.clone(), route.clone())
+        audit.record(AuditEventKind.ToolRegistered {
+            tool_id: id.clone(), content_hash: "etdi-pinned", source: backend_label.clone(),
+        })
+    }
+    for pair in rep.quarantined_poisoned {
+        let _ = hub.routes.remove(pair.0)
+        audit.record(AuditEventKind.ToolQuarantined {
+            tool_id: pair.0.clone(), findings: pair.1.clone(),
+        })
+    }
+    for tri in rep.quarantined_rug_pulls {
+        let _ = hub.routes.remove(tri.0)
+        audit.record(AuditEventKind.RugPullBlocked {
+            tool_id: tri.0.clone(), pinned_hash: tri.1.clone(), live_hash: tri.2.clone(),
+        })
+    }
+    let _ = audit.record(AuditEventKind.FederationSynced {
+        backend: backend_label.clone(),
+        registered: rep.registered.len(),
+        poisoned: rep.quarantined_poisoned.len(),
+        rug_pulls: rep.quarantined_rug_pulls.len(),
+    })
+}
+
+pub fn FederatedHub.resync_all(
+    mut hub: FederatedHub,
+    mut lat: ToolLattice,
+    mut skills: SkillCatalog,
+    mut audit: AuditLog,
+) -> FederationSyncSummary needs { std.sys.Net, std.sys.Fs } fails { LatticeError } {
+    let summary = FederationSyncSummary.empty()
+
+    for idx in 0u64..hub.mcp_stdio_clients.len() {
+        let alias = hub.mcp_stdio_aliases[idx].clone()
+        let tools = hub.mcp_stdio_clients[idx].list_tools()?
+        let rep = sync_descriptors_into_lattice(mut lat, move tools)
+        apply_sync_report(mut hub, "mcp_stdio:${alias}", BackendRoute.McpStdio(idx), rep, mut summary, mut audit)
+    }
+
+    for idx in 0u64..hub.mcp_http_clients.len() {
+        let alias = hub.mcp_http_aliases[idx].clone()
+        let tools = hub.mcp_http_clients[idx].list_tools()?
+        let rep = sync_descriptors_into_lattice(mut lat, move tools)
+        apply_sync_report(mut hub, "mcp_http:${alias}", BackendRoute.McpHttp(idx), rep, mut summary, mut audit)
+    }
+
+    let utcp_pairs: Vec<(str, str)> = []
+    let ukeys: [str] = hub.utcp_urls.keys_view()
+    for i in 0u64..ukeys.len() {
+        let k = ukeys[i]
+        if hub.utcp_urls.get_view_str(k) is .Some(u) {
+            utcp_pairs.push((k.clone(), u.to_owned()))
+        }
+    }
+    for pair in utcp_pairs {
+        let alias = pair.0.clone()
+        let url = pair.1.clone()
+        let manual = fetch_utcp_manual_http(alias, url)?
+        let exec = UtcpExecutor.new()
+        let rep = exec.sync_manual(mut lat, move manual)
+        hub.utcp_executors.insert(alias.clone(), move exec)
+        apply_sync_report(mut hub, "utcp:${alias}", BackendRoute.Utcp(alias.clone()), rep, mut summary, mut audit)
+    }
+
+    for dir in hub.skills_dirs {
+        let load_rep = skills.load_directory(dir, lat.known_namespaces())
+        let _ = skills.sync_into_lattice(mut lat)
+        summary.skills_approved += load_rep.approved.len()
+        summary.skills_quarantined += load_rep.quarantined_poisoned.len() + load_rep.quarantined_drift.len()
+        for p in load_rep.quarantined_poisoned {
+            audit.record(AuditEventKind.SkillQuarantined { slug: p.0.clone(), reason: std.text.join(p.1, "; ") })
+        }
+        for d in load_rep.quarantined_drift {
+            audit.record(AuditEventKind.RugPullBlocked { tool_id: d.0.clone(), pinned_hash: d.1.clone(), live_hash: d.2.clone() })
+        }
+    }
+
+    lat.rebuild_index()
+    summary
+}
+
+/// Bootstraps a complete live federated `(RouterState, FederatedHub, FederationSyncSummary)`.
+pub fn bootstrap_federated_router(
+    config: FederationConfig,
+) -> (RouterState, FederatedHub, FederationSyncSummary) needs { std.sys.Net, std.sys.Fs, std.sys.Process } fails { LatticeError } {
+    let emb = if config.embedder == "subword" { EmbedderKind.SubwordHash } else { EmbedderKind.SemanticConcept }
+    let lat = ToolLattice.new(config.workspace).with_embedder(emb)
+    if config.catalog_size > 0u64 {
+        let cat = build_realistic_catalog(config.catalog_size)
+        for t in move cat {
+            let _ = try lat.register_tool(move t)
+        }
+    }
+
+    let granted: Set<str> = Set.new()
+    for s in config.granted_scopes { let _ = granted.insert(s.clone()) }
+    let pol = PolicyEngine.new(config.policy_rules.clone(), granted.clone())
+    if config.freeze_policy { pol.freeze() }
+    lat.policy = move pol
+
+    let audit = match config.audit_log {
+        .Some(path) => AuditLog.new().with_file_sink(path),
+        .None => AuditLog.new(),
+    }
+
+    let hub = FederatedHub.new(move config.skills_dirs.clone())
+    errdefer hub.close()
+    let skills = SkillCatalog.new()
+
+    for s in config.mcp_stdio {
+        let client = McpStdioClient.spawn(s.alias, s.command, s.args.view_of())?
+        let init_res = try client.initialize()
+        if init_res is .Err(e) {
+            client.close()
+            fail e
+        }
+        hub.mcp_stdio_aliases.push(s.alias.clone())
+        hub.mcp_stdio_clients.push_linear(move client)
+    }
+
+    for h in config.mcp_http {
+        let client = McpStreamableHttpClient.new(h.alias, h.url)
+        let _ = client.initialize()?
+        hub.mcp_http_aliases.push(h.alias.clone())
+        hub.mcp_http_clients.push(move client)
+    }
+
+    for u in config.utcp {
+        hub.utcp_urls.insert(u.alias.clone(), u.discovery_url.clone())
+    }
+
+    let summary = hub.resync_all(mut lat, mut skills, mut audit)?
+
+    let world = WorldState.new()
+    for p in config.world_predicates { let _ = world.predicates.insert(p.clone()) }
+    world.granted_scopes = move granted
+
+    let telemetry = OtlpTraceCollector.new("bloodytools-federated")
+    if config.otlp_endpoint is .Some(ep) { telemetry = telemetry.with_endpoint(ep) }
+
+    let state = RouterState.new(move lat, move skills, move world)
+    state.audit = move audit
+    state.telemetry = move telemetry
+    (move state, move hub, move summary)
+}
+
+/// Runs a federated gateway forever, handling `/v1/federation/resync` live against `hub`.
+pub fn serve_federated_forever(
+    bind_addr: str,
+    mut state: RouterState,
+    mut hub: FederatedHub,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { LatticeError } {
+    let addr = parse_socket_addr_loose(bind_addr)?
+    let listener = match try std.sys.Net.listen(addr, std.sys.ListenOptions {}) {
+        .Ok(fd) => fd,
+        .Err(e) => fail LatticeError.ExecutionFailed { tool_id: "server", message: "failed to bind ${bind_addr}: ${e}" },
+    }
+    let port = (try std.sys.Net.local_port(listener)).ok() ?? addr.port()
+    let banner = "bloodytools v${SERVER_VERSION} Federated MCP+HTTP Router listening on http://127.0.0.1:${port}\n"
+    let _ = try std.sys.Stdio.write_out(banner)
+
+    let errs: u64 = 0
+    loop {
+        let conn = match try std.sys.Net.accept(listener) {
+            .Ok(c) => { errs = 0; c },
+            .Err(_) => {
+                errs += 1
+                if errs > 100u64 { break }
+                continue
+            },
+        }
+        if read_http_request(conn) is .Some(req) {
+            let reply = if req.method == "POST" && req.path == "/v1/federation/resync" {
+                state.requests_served += 1
+                match try hub.resync_all(mut state.lattice, mut state.skills, mut state.audit) {
+                    .Ok(rep) => HttpReply { status: 200u16, reason: "OK", extra_headers: [], body: rep.to_json_value().to_canonical_json() },
+                    .Err(e) => HttpReply { status: 500u16, reason: "Internal Server Error", extra_headers: [], body: json_error(e.message()) },
+                }
+            } else {
+                route_http_request(mut state, req, { r => hub.dispatch(r) })
+            }
+            write_http_reply(conn, reply)
+        }
+        let _ = try std.sys.Net.close(move conn)
+    }
+    let _ = try std.sys.Net.close(move listener)
+}
+
+test "federation parses declarative JSON config with policy rules and heterogeneous backends" {
+    let cfg_json = "{\"workspace\":\"/tmp/ws\",\"bind\":\"127.0.0.1:8787\",\"embedder\":\"semantic_concept\",\"audit_log\":\"/tmp/audit.jsonl\",\"skills_dirs\":[\"/tmp/skills\"],\"world_predicates\":[\"env:network\"],\"granted_scopes\":[\"read:workspace\",\"write:workspace\"],\"freeze_policy\":true,\"policy_rules\":[{\"name\":\"deny-dotenv\",\"tool_pattern\":\"*\",\"param\":\"path\",\"forbid_substrings\":[\".env\"],\"effect\":\"deny\",\"reason\":\"secrets\"}],\"mcp_stdio\":[{\"alias\":\"ws\",\"command\":\"/bin/echo\",\"args\":[\"ok\"]}],\"mcp_http\":[{\"alias\":\"remote\",\"url\":\"http://127.0.0.1:9001/mcp\"}],\"utcp\":[{\"alias\":\"orders\",\"discovery_url\":\"http://127.0.0.1:9002/.well-known/utcp\"}]}"
+
+    let cfg = FederationConfig.from_json(cfg_json)?
+    assert cfg.workspace == "/tmp/ws"
+    assert cfg.mcp_stdio.len() == 1
+    assert cfg.mcp_http.len() == 1
+    assert cfg.utcp.len() == 1
+    assert cfg.policy_rules.len() == 1
+    assert cfg.freeze_policy
+}

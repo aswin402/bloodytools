@@ -1,0 +1,274 @@
+namespace bloodytools
+
+// CLI Entrypoint for `bloodytools` — Native Blood Zero-Dependency ToolLattice Engine.
+// Note: in Blood `std.os.args()[0]` is the FIRST user argument (not the program name).
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("${s}\n")
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    "${s}${std.text.repeat(" ", width - s.len())}"
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    "${std.text.repeat(" ", width - s.len())}${s}"
+}
+
+priv fn fmt_f64_1(x: f64) -> str {
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let scaled = std.f64.round(ax * 10.0).to_u64()
+    let whole = scaled / 10u64
+    let frac = scaled % 10u64
+    if neg { "-${whole}.${frac}" } else { "${whole}.${frac}" }
+}
+
+priv fn fmt_f64_0(x: f64) -> str {
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let whole = std.f64.round(ax).to_u64()
+    if neg { "-${whole}" } else { "${whole}" }
+}
+
+priv fn print_ablation(catalog_size: u64) needs { std.sys.Stdio } {
+    out_line("==============================================================================================================================================")
+    out_line(" BLOODYTOOLS (Native Blood) PROGRESSIVE ABLATION BENCHMARK (Catalog = ${catalog_size} tools, 18 realistic scenarios)")
+    out_line("==============================================================================================================================================")
+    let results = run_ablation_suite(catalog_size)
+    out_line("${pad_right("Variant", 42)} | ${pad_left("|S|", 5)} | ${pad_left("Simp", 4)}/${pad_right("Cmp", 4)} | ${pad_left("Tok/T", 7)} | ${pad_left("Rec%", 6)} | ${pad_left("Prec%", 6)} | ${pad_left("F1%", 6)} | ${pad_left("Pre%", 6)} | ${pad_left("Trap%", 5)} | ${pad_left("4K%", 5)}/${pad_left("8K%", 5)}/${pad_left("128K%", 5)} | ${pad_left("Ent", 5)} | ${pad_left("KV%", 6)} | ${pad_left("Lat(us)", 7)}")
+    out_line(std.text.repeat("-", 142))
+    for r in results {
+        let row = "${pad_right(r.name, 42)} | ${pad_left(fmt_f64_1(r.avg_tools_selected), 5)} | ${pad_left(fmt_f64_1(r.simple_avg_tools), 4)}/${pad_right(fmt_f64_1(r.complex_avg_tools), 4)} | ${pad_left(fmt_f64_0(r.avg_tokens_per_turn), 7)} | ${pad_left(fmt_f64_1(r.essential_recall_pct), 6)} | ${pad_left(fmt_f64_1(r.precision_pct), 6)} | ${pad_left(fmt_f64_1(r.f1_pct), 6)} | ${pad_left(fmt_f64_1(r.prereq_complete_pct), 6)} | ${pad_left(fmt_f64_1(r.trap_leakage_pct), 5)} | ${pad_left(fmt_f64_1(r.slm_4k_survival_pct), 5)}/${pad_left(fmt_f64_1(r.slm_8k_survival_pct), 5)}/${pad_left(fmt_f64_1(r.llm_128k_survival_pct), 5)} | ${pad_left(fmt_f64_2(r.avg_entropy_nats), 5)} | ${pad_left(fmt_f64_1(r.kv_cache_hit_pct), 6)} | ${pad_left(fmt_f64_0(r.avg_latency_us), 7)}"
+        out_line(row)
+    }
+}
+
+priv fn print_scale() needs { std.sys.Stdio } {
+    out_line("================================================================================================")
+    out_line(" BLOODYTOOLS (Native Blood) MULTI-SCALE STRESS BENCHMARK (60 -> 2,500 tools)")
+    out_line("================================================================================================")
+    out_line("${pad_left("Tools", 8)} | ${pad_left("Build(ms)", 10)} | ${pad_left("P50(us)", 10)} | ${pad_left("P99(us)", 10)} | ${pad_left("Avg |S|", 8)} | ${pad_left("DumpAllTok", 11)} | ${pad_left("LatticeTok", 11)} | ${pad_left("Saved%", 9)}")
+    out_line(std.text.repeat("-", 96))
+    for pt in run_scale_benchmark() {
+        let row = "${pad_left("${pt.catalog_size}", 8)} | ${pad_left(fmt_f64_2(pt.index_build_ms), 10)} | ${pad_left(fmt_f64_0(pt.p50_select_us), 10)} | ${pad_left(fmt_f64_0(pt.p99_select_us), 10)} | ${pad_left(fmt_f64_2(pt.avg_selected_tools), 8)} | ${pad_left("${pt.dump_all_tokens}", 11)} | ${pad_left("${pt.lattice_tokens}", 11)} | ${pad_left("${fmt_f64_2(pt.token_reduction_pct)}%", 9)}"
+        out_line(row)
+    }
+}
+
+priv fn print_security() needs { std.sys.Stdio, std.tasks.Tasks } {
+    let sec = run_security_and_scheduler_benchmark()
+    out_line("================================================================================================")
+    out_line(" ZERO-TRUST SECURITY KERNEL & PARALLEL SCHEDULER BENCHMARK")
+    out_line("================================================================================================")
+    for d in sec.details {
+        let tag = if d.1 { "BLOCKED" } else { "MISSED " }
+        out_line("  [${tag}] ${d.0}")
+    }
+    let pct = (sec.attacks_blocked.to_f64() / sec.total_attacks.to_f64()) * 100.0
+    out_line("  Summary: ${sec.attacks_blocked}/${sec.total_attacks} attacks blocked (${fmt_f64_1(pct)}% ASR reduction) | ${sec.benign_false_positives}/${sec.benign_cases} benign false-positives | Parallel Speedup = ${fmt_f64_2(sec.parallel_speedup)}x")
+}
+
+priv fn print_inspect(catalog_size: u64) needs { std.sys.Stdio } {
+    let catalog = build_realistic_catalog(catalog_size)
+    let lat = ToolLattice.new("/workspace")
+    for t in move catalog { let _ = try lat.register_tool(move t) }
+    lat.graph.add_prior_edge("fs.edit_hashline", "shell.run_tests", 5.0)
+    lat.rebuild_index()
+
+    let scenarios = build_benchmark_scenarios()
+    let budget = ContextBudget.slm_8k()
+    out_line("=== PER-SCENARIO DIAGNOSTICS (bloodytools, N=${catalog_size}) ===")
+    for sc in scenarios {
+        let .Some(plan) = (try lat.plan_turn(sc.query, sc.world, budget, .None)).ok() else { continue }
+        let ws = plan.working_set
+        let sel = ws.tool_ids()
+        let missing: Vec<str> = []
+        for r in sc.required_tools { if !sel.contains(r) { missing.push(r.clone()) } }
+        for p in sc.prerequisite_tools { if !sel.contains(p) { missing.push(p.clone()) } }
+        let leaked: Vec<str> = []
+        for f in sc.forbidden_tools { if sel.contains(f) { leaked.push(f.clone()) } }
+
+        out_line("\n[${sc.name}] |S|=${ws.metrics.total_selected} tok=${ws.metrics.total_compact_tokens} (verbose=${ws.metrics.total_verbose_tokens}) cov=${fmt_f64_2(ws.metrics.intent_coverage)} ent=${fmt_f64_2(ws.metrics.shannon_entropy_nats)}")
+        out_line("  selected: [${std.text.join(sel, ", ")}]")
+        if !ws.execution_chains.is_empty() {
+            out_line("  chains  : ${ws.execution_chains.len()} chain(s)")
+        }
+        if !missing.is_empty() { out_line("  MISSING : [${std.text.join(missing, ", ")}]") }
+        if !leaked.is_empty() { out_line("  LEAKED  : [${std.text.join(leaked, ", ")}]") }
+    }
+}
+
+priv fn run_serve_cli(args: [str]) needs { std.sys.Host } fails { LatticeError } {
+    let config_path: Option<str> = .None
+    let bind_override: Option<str> = .None
+    let workspace = "."
+    let skills_dir: Option<str> = .None
+    let audit_log: Option<str> = .None
+    let catalog_size: u64 = 60u64
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--config" && i + 1 < args.len() {
+            config_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--bind" && i + 1 < args.len() {
+            bind_override = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--workspace" && i + 1 < args.len() {
+            workspace = args[i + 1].clone()
+            i += 2
+        } else if a == "--skills-dir" && i + 1 < args.len() {
+            skills_dir = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--audit-log" && i + 1 < args.len() {
+            audit_log = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--catalog" && i + 1 < args.len() {
+            catalog_size = (try std.num.parse_u64(args[i + 1])).ok() ?? 60u64
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    if config_path is .Some(cfg_p) {
+        let cfg = FederationConfig.from_file(cfg_p)?
+        let bind_addr = bind_override ?? cfg.bind.clone()
+        let (state, hub, summary) = bootstrap_federated_router(cfg)?
+        defer hub.close()
+        out_line("Federated bootstrap synced ${summary.backends_synced.len()} backend(s): registered=${summary.registered} poisoned=${summary.poisoned} rug_pulls=${summary.rug_pulls}")
+        serve_federated_forever(bind_addr, mut state, mut hub)?
+        return
+    }
+
+    let lat = ToolLattice.new(workspace)
+    if catalog_size > 0u64 {
+        let cat = build_realistic_catalog(catalog_size)
+        for t in move cat { let _ = try lat.register_tool(move t) }
+    }
+    let skills = SkillCatalog.new()
+    if skills_dir is .Some(sdir) {
+        let _ = skills.load_directory(sdir, lat.known_namespaces())
+        let _ = skills.sync_into_lattice(mut lat)
+    }
+    lat.rebuild_index()
+
+    let world = WorldState.new().with_predicates(["env:network", "env:git_repo", "env:docker", "env:kubeconfig"])
+    let state = RouterState.new(move lat, move skills, move world)
+    if audit_log is .Some(al) { state.audit = AuditLog.new().with_file_sink(al) }
+    let bind_addr = bind_override ?? "127.0.0.1:8787"
+    serve_forever(bind_addr, mut state)?
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    out_line("bloodytools v0.0.8 — Native Blood Zero-Dependency Mathematical AI Agent Tool Engine")
+    out_line("Usage: bloodytools [COMMAND] [ARGS...]")
+    out_line("  all               Run 500-tool ablation, 60->2500 scaling sweep, and 10-attack security benchmark (default)")
+    out_line("  ablate [N]        Run 7-variant progressive ablation benchmark on N-tool catalog (default 500)")
+    out_line("  scale             Run 60 / 200 / 500 / 2,500 scaling benchmark")
+    out_line("  security          Run 10-attack security kernel & parallel scheduler benchmark")
+    out_line("  inspect [N]       Print per-scenario working sets, chains, missing/leaked tools")
+    out_line("  demo              Run interactive end-to-end engine demo")
+    out_line("  serve [OPTS]      Start standalone MCP 2025-03-26 + REST router daemon")
+    out_line("                    (--config FILE | --bind HOST:PORT | --workspace DIR | --skills-dir DIR | --audit-log FILE | --catalog N)")
+    out_line("  mcp-serve-stdio <WS> [--rug-pull-after=N]   Run local MCP stdio workspace server")
+    out_line("  eval-all          Run all 11 reproducible subsystem evaluation suites")
+    out_line("  eval-{online,codemode,embedders,delegation,skills,approvals,prefetch,telemetry,protocols,server,federation}")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let cmd: str = if args.is_empty() { "all" } else { args[0].clone() }
+
+        let res: Result<(), LatticeError> = if cmd == "all" {
+            print_ablation(500u64)
+            out_line("")
+            print_scale()
+            out_line("")
+            print_security()
+            .Ok(())
+        } else if cmd == "ablate" {
+            let n = if args.len() > 1 { (try std.num.parse_u64(args[1])).ok() ?? 500u64 } else { 500u64 }
+            print_ablation(n)
+            .Ok(())
+        } else if cmd == "scale" {
+            print_scale()
+            .Ok(())
+        } else if cmd == "security" {
+            print_security()
+            .Ok(())
+        } else if cmd == "inspect" {
+            let n = if args.len() > 1 { (try std.num.parse_u64(args[1])).ok() ?? 500u64 } else { 500u64 }
+            print_inspect(n)
+            .Ok(())
+        } else if cmd == "demo" {
+            try run_demo()
+        } else if cmd == "serve" {
+            let rest = if args.len() > 1 { args.view_of()[1..args.len()] } else { args.view_of()[0..0] }
+            try run_serve_cli(rest)
+        } else if cmd == "mcp-serve-stdio" {
+            let ws = if args.len() > 1 { args[1].clone() } else { "/tmp" }
+            let rp: Option<u64> = .None
+            for i in 2u64..args.len() {
+                if (try args[i].strip_prefix("--rug-pull-after=")).ok() is .Some(v) {
+                    rp = (try std.num.parse_u64(v)).ok()
+                }
+            }
+            try run_mcp_stdio_demo_server(ws, rp)
+        } else if cmd == "eval-online" {
+            try run_eval_online()
+        } else if cmd == "eval-codemode" {
+            try run_eval_codemode()
+        } else if cmd == "eval-embedders" {
+            try run_eval_embedders()
+        } else if cmd == "eval-delegation" {
+            try run_eval_delegation()
+        } else if cmd == "eval-skills" {
+            try run_eval_skills()
+        } else if cmd == "eval-approvals" {
+            try run_eval_approvals()
+        } else if cmd == "eval-prefetch" {
+            run_eval_prefetch()
+            .Ok(())
+        } else if cmd == "eval-telemetry" {
+            run_eval_telemetry()
+            .Ok(())
+        } else if cmd == "eval-protocols" {
+            try run_eval_protocols()
+        } else if cmd == "eval-server" {
+            try run_eval_server()
+        } else if cmd == "eval-federation" {
+            try run_eval_federation()
+        } else if cmd == "eval-all" {
+            try {
+                run_eval_online()?
+                run_eval_codemode()?
+                run_eval_embedders()?
+                run_eval_delegation()?
+                run_eval_skills()?
+                run_eval_approvals()?
+                run_eval_prefetch()
+                run_eval_telemetry()
+                run_eval_protocols()?
+                run_eval_server()?
+                run_eval_federation()?
+            }
+        } else {
+            print_usage()
+            .Ok(())
+        }
+
+        match res {
+            .Ok(_) => 0u8,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodytools error: ${e.message()}")
+                1u8
+            },
+        }
+    }
+}

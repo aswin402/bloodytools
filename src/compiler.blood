@@ -1,0 +1,719 @@
+namespace bloodytools
+
+// Layer 4a: Deterministic TSCG Compact Schema Compiler, Opaque Ready-Frontier Renderer,
+// Universal Polyglot Tool-Call Parser, Unambiguous Resolver, and Safety-Stratified Canonicalizer.
+
+@derive(Copy)
+pub struct CompileOptions {
+    pub include_example: bool
+    pub include_anti_patterns: bool
+    pub include_preconditions: bool
+    pub max_desc_chars: u64
+}
+
+pub fn CompileOptions.default_options() -> CompileOptions {
+    CompileOptions {
+        include_example: true,
+        include_anti_patterns: true,
+        include_preconditions: true,
+        max_desc_chars: 96,
+    }
+}
+
+pub struct CompiledTool {
+    pub tool_id: str
+    pub compact_wire: str
+    pub compact_tokens: u64
+    pub verbose_json_tokens: u64
+    pub compression_ratio: f64
+}
+
+priv fn truncate_inline(text: str, max_bytes: u64) -> str {
+    let trimmed = text.trim()
+    if trimmed.len() <= max_bytes {
+        return trimmed
+    }
+    let cut_limit: u64 = if max_bytes > 3 { max_bytes - 3 } else { 0 }
+    let cut: u64 = trimmed.floor_char_boundary(cut_limit)
+    let head: view str = trimmed[0..cut]
+    "${head}..."
+}
+
+pub fn compile_tool(tool: ToolDescriptor, opts: CompileOptions) -> CompiledTool {
+    let params_sig: Vec<str> = Vec.with_capacity(tool.params.len())
+    for p in tool.params { params_sig.push(p.compact_sig()) }
+    let ps = std.text.join(params_sig, ",")
+    let out = "${tool.id}(${ps})->${tool.return_type} # ${truncate_inline(tool.description, opts.max_desc_chars)}"
+
+    if opts.include_preconditions && !tool.preconditions.is_empty() {
+        out.push(" [PRE:")
+        out.push(std.text.join(tool.preconditions, ","))
+        out.push("]")
+    }
+    if opts.include_anti_patterns && !tool.anti_patterns.is_empty() {
+        out.push(" [NOT:")
+        out.push(truncate_inline(std.text.join(tool.anti_patterns, "; "), 64))
+        out.push("]")
+    }
+    if opts.include_example && tool.input_examples.get_view(0) is .Some(ex) {
+        out.push(" ex:")
+        out.push(JsonValue.Object(ex.to_owned()).to_canonical_json())
+    }
+
+    let compact_tokens = estimate_tokens(out)
+    let verbose_json_tokens = tool.verbose_json_tokens()
+    let compression_ratio: f64 = if verbose_json_tokens > 0 {
+        1.0 - (compact_tokens.to_f64() / verbose_json_tokens.to_f64())
+    } else {
+        0.0
+    }
+    CompiledTool {
+        tool_id: tool.id.clone(),
+        compact_wire: move out,
+        compact_tokens,
+        verbose_json_tokens,
+        compression_ratio,
+    }
+}
+
+pub fn render_working_set_block(
+    tools: [ToolDescriptor],
+    execution_chains: [Vec<str>],
+    opts: CompileOptions,
+) -> (str, u64, u64) {
+    let lines: Vec<str> = Vec.with_capacity(tools.len() + execution_chains.len() + 2)
+    let compact_tok: u64 = 0
+    let verbose_tok: u64 = 0
+    lines.push("TOOLS (compact grammar; call by exact id):")
+    for i in 0u64..tools.len() {
+        let c = compile_tool(tools[i], opts)
+        compact_tok += c.compact_tokens
+        verbose_tok += c.verbose_json_tokens
+        lines.push(c.compact_wire)
+    }
+    if execution_chains.len() > 0 {
+        lines.push("PREREQUISITE ORDER:")
+        for i in 0u64..execution_chains.len() {
+            let hint = "  ${std.text.join(execution_chains[i], " -> ")}"
+            compact_tok += estimate_tokens(hint)
+            lines.push(move hint)
+        }
+    }
+    (std.text.join(lines, "\n"), compact_tok, verbose_tok)
+}
+
+/// Renders ONLY the executable Ready Frontier `F*(S*, W)` with Opaque Locked-Step Banners
+/// (zero Pink-Elephant locked tool identifier leakage!).
+pub fn render_frontier_block(
+    ready_tools: [ToolDescriptor],
+    locked_goal_ids: [str],
+    completed_prereq_ids: [str],
+    opts: CompileOptions,
+) -> (str, u64, u64) {
+    let lines: Vec<str> = Vec.with_capacity(ready_tools.len() + 4)
+    let compact_tok: u64 = 0
+    let verbose_tok: u64 = 0
+    lines.push("READY TOOLS (you have live access to these; call exact id now):")
+    for i in 0u64..ready_tools.len() {
+        let c = compile_tool(ready_tools[i], opts)
+        compact_tok += c.compact_tokens
+        verbose_tok += c.verbose_json_tokens
+        lines.push(c.compact_wire)
+    }
+    if completed_prereq_ids.len() > 0 {
+        let done_vec: Vec<str> = []
+        for i in 0u64..completed_prereq_ids.len() { done_vec.push(completed_prereq_ids[i].clone()) }
+        let done_line = "COMPLETED STEPS: ${std.text.join(done_vec, ", ")}"
+        compact_tok += estimate_tokens(done_line)
+        lines.push(move done_line)
+    }
+    if locked_goal_ids.len() > 0 {
+        let locked_line = "WORKFLOW PROGRESS: ${locked_goal_ids.len()} downstream step(s) will unlock automatically after you invoke a READY TOOL above now."
+        compact_tok += estimate_tokens(locked_line)
+        lines.push(move locked_line)
+    }
+    (std.text.join(lines, "\n"), compact_tok, verbose_tok)
+}
+
+@derive(Eq)
+pub struct ParsedToolCall {
+    pub tool_id: str
+    pub args: Map<str, JsonValue>
+}
+
+/// Universal Polyglot Tool-Call Parser supporting JSON envelopes (strict & lenient),
+/// Pythonic `<|tool_call_start|>[tool.id(k="v")]<|tool_call_end|>`, and hybrid `tool.id({...})`.
+pub fn parse_model_tool_calls(content: str) -> Vec<ParsedToolCall> {
+    let calls: Vec<ParsedToolCall> = []
+    if extract_first_json_object(content) is .Some(val) && val.as_object_view() is .Some(obj) {
+        if obj.get_view_str("calls") is .Some(cv) && cv.as_array_view() is .Some(arr) {
+            for item in arr {
+                if item.as_object_view() is .Some(m) {
+                    if parse_json_call_object(m) is .Some(tc) {
+                        calls.push(move tc)
+                    }
+                }
+            }
+        } else if parse_json_call_object(obj) is .Some(tc) {
+            calls.push(move tc)
+        }
+    }
+    if !calls.is_empty() {
+        return calls
+    }
+    parse_function_style_calls(content)
+}
+
+priv fn parse_json_call_object(obj: Map<str, JsonValue>) -> Option<ParsedToolCall> {
+    let name_key: str = if obj.contains_str("tool") {
+        "tool"
+    } else if obj.contains_str("name") {
+        "name"
+    } else if obj.contains_str("tool_id") {
+        "tool_id"
+    } else {
+        return .None
+    }
+    let .Some(nv) = obj.get_view_str(name_key) else { return .None }
+    let .Some(raw_name) = nv.as_str() else { return .None }
+    let name = raw_name.trim()
+    if name.is_empty() { return .None }
+
+    let args_val_opt: Option<view JsonValue> = match obj.get_view_str("args") {
+        .Some(v) => .Some(v),
+        .None => obj.get_view_str("arguments"),
+    }
+    let args: Map<str, JsonValue> = match args_val_opt {
+        .Some(v) => match v {
+            .Object(m) => m.clone(),
+            .Str(s) => {
+                if extract_first_json_object(s) is .Some(inner) && inner.as_object_view() is .Some(im) {
+                    im.to_owned()
+                } else {
+                    Map.new()
+                }
+            },
+            _ => Map.new(),
+        },
+        .None => {
+            let flat: Map<str, JsonValue> = Map.new()
+            let ks: [str] = obj.keys_view()
+            for i in 0u64..ks.len() {
+                let k = ks[i]
+                if k != name_key && k != "args" && k != "arguments" {
+                    if obj.get_view_str(k) is .Some(val) {
+                        flat.insert(k.clone(), val.to_owned())
+                    }
+                }
+            }
+            flat
+        },
+    }
+    .Some(ParsedToolCall { tool_id: move name, args: move args })
+}
+
+priv fn is_ident_start(b: u8) -> bool { is_ascii_alpha(b) || b == '_' }
+priv fn is_tool_ident_char(b: u8) -> bool { is_ascii_alnum(b) || b == '_' || b == '.' || b == '-' }
+priv fn is_param_ident_char(b: u8) -> bool { is_ascii_alnum(b) || b == '_' || b == '-' }
+
+priv fn skip_ws_idx(bytes: [u8], mut pos: u64) {
+    while pos < bytes.len() && is_ascii_ws(bytes[pos]) { pos += 1 }
+}
+
+priv fn parse_function_style_calls(text: str) -> Vec<ParsedToolCall> {
+    let bytes: [u8] = text
+    let calls: Vec<ParsedToolCall> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '"' {
+            i += 1
+            while i < bytes.len() {
+                if bytes[i] == '\\' {
+                    i = std.num.min(i + 2, bytes.len())
+                } else if bytes[i] == '"' {
+                    i += 1
+                    break
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        if is_ident_start(bytes[i]) {
+            let start = i
+            let prev_is_ident = start > 0 && is_tool_ident_char(bytes[start - 1])
+            if !prev_is_ident {
+                let end = start + 1
+                while end < bytes.len() && is_tool_ident_char(bytes[end]) { end += 1 }
+                let ident: view str = text[start..end]
+                let cur = end
+                skip_ws_idx(bytes, mut cur)
+                if cur < bytes.len() && bytes[cur] == '(' {
+                    cur += 1
+                    if parse_call_arg_list(text, cur) is .Some((args, next_pos)) {
+                        let looks_like_tool = ident.contains(".") || ident.contains("_") || !args.is_empty()
+                        if looks_like_tool {
+                            calls.push(ParsedToolCall { tool_id: ident.to_owned(), args: move args })
+                            i = next_pos
+                            continue
+                        }
+                    }
+                }
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    calls
+}
+
+priv fn parse_call_arg_list(text: str, start_pos: u64) -> Option<(Map<str, JsonValue>, u64)> {
+    let bytes: [u8] = text
+    let pos = start_pos
+    skip_ws_idx(bytes, mut pos)
+    if pos >= bytes.len() { return .None }
+    if bytes[pos] == ')' {
+        return .Some((Map.new(), pos + 1))
+    }
+    if bytes[pos] == '{' {
+        let rest: view str = text[pos..]
+        let .Some((val, consumed)) = (try parse_json_prefix_lenient(rest)).ok() else { return .None }
+        let .Some(m) = val.as_object_view() else { return .None }
+        let owned_map = m.to_owned()
+        pos += consumed
+        skip_ws_idx(bytes, mut pos)
+        if pos < bytes.len() && bytes[pos] == ')' {
+            return .Some((move owned_map, pos + 1))
+        }
+        return .None
+    }
+
+    let args: Map<str, JsonValue> = Map.new()
+    while true {
+        skip_ws_idx(bytes, mut pos)
+        if pos >= bytes.len() { return .None }
+        if bytes[pos] == ')' {
+            return .Some((move args, pos + 1))
+        }
+        let key: str = if bytes[pos] == '"' || bytes[pos] == '\'' {
+            let rest: view str = text[pos..]
+            let .Some((kv, consumed)) = (try parse_json_prefix_lenient(rest)).ok() else { return .None }
+            pos += consumed
+            let .Some(ks) = kv.as_str() else { return .None }
+            ks
+        } else if is_ident_start(bytes[pos]) {
+            let k_start = pos
+            pos += 1
+            while pos < bytes.len() && is_param_ident_char(bytes[pos]) { pos += 1 }
+            let k_slice: view str = text[k_start..pos]
+            k_slice.to_owned()
+        } else {
+            return .None
+        }
+
+        skip_ws_idx(bytes, mut pos)
+        if pos >= bytes.len() || (bytes[pos] != '=' && bytes[pos] != ':') { return .None }
+        pos += 1
+        skip_ws_idx(bytes, mut pos)
+        if pos >= bytes.len() { return .None }
+
+        let val_rest: view str = text[pos..]
+        let .Some((val, consumed)) = (try parse_json_prefix_lenient(val_rest)).ok() else { return .None }
+        pos += consumed
+        args.insert(move key, move val)
+
+        skip_ws_idx(bytes, mut pos)
+        if pos >= bytes.len() { return .None }
+        if bytes[pos] == ',' {
+            pos += 1
+        } else if bytes[pos] == ')' {
+            return .Some((move args, pos + 1))
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Resolves an emitted tool name against the active working set without guessing on ambiguity.
+pub fn resolve_tool_id(emitted: str, active_tool_ids: [str]) -> Option<str> {
+    let trimmed = emitted.trim()
+    let clean = strip_quotes_edge(trimmed)
+    if clean.is_empty() { return .None }
+
+    for i in 0u64..active_tool_ids.len() {
+        if active_tool_ids[i] == clean { return .Some(active_tool_ids[i].clone()) }
+    }
+    for i in 0u64..active_tool_ids.len() {
+        if eq_ignore_ascii_case(active_tool_ids[i], clean) { return .Some(active_tool_ids[i].clone()) }
+    }
+
+    let norm_matches: Vec<str> = []
+    for i in 0u64..active_tool_ids.len() {
+        let underscored = active_tool_ids[i].replace(".", "_")
+        if eq_ignore_ascii_case(underscored, clean) {
+            norm_matches.push(active_tool_ids[i].clone())
+        }
+    }
+    if norm_matches.len() == 1 { return .Some(norm_matches[0].clone()) }
+
+    let suffix = ".${clean}"
+    let suffix_matches: Vec<str> = []
+    for i in 0u64..active_tool_ids.len() {
+        let id = active_tool_ids[i]
+        if id.len() > suffix.len() {
+            let tail_start = id.len() - suffix.len()
+            if id.is_char_boundary(tail_start) {
+                let tail: view str = id[tail_start..]
+                if eq_ignore_ascii_case(tail, suffix) {
+                    suffix_matches.push(id.clone())
+                }
+            }
+        }
+    }
+    if suffix_matches.len() == 1 { return .Some(suffix_matches[0].clone()) }
+    .None
+}
+
+priv fn strip_quotes_edge(s: str) -> str {
+    let bytes: [u8] = s
+    let lo: u64 = 0
+    let hi: u64 = bytes.len()
+    while lo < hi && (bytes[lo] == '"' || bytes[lo] == '\'') { lo += 1 }
+    while hi > lo && (bytes[hi - 1] == '"' || bytes[hi - 1] == '\'') { hi -= 1 }
+    if lo == 0 && hi == bytes.len() { s.clone() } else {
+        let sl: view str = s[lo..hi]
+        sl.to_owned()
+    }
+}
+
+pub struct CanonicalizedArgs {
+    pub args: Map<str, JsonValue>
+    pub coercions_applied: Vec<str>
+}
+
+/// Validates and deterministically canonicalizes tool arguments before execution.
+pub fn canonicalize_and_validate(
+    tool: ToolDescriptor,
+    raw_args: Map<str, JsonValue>,
+    workspace_root: str,
+) -> CanonicalizedArgs fails { LatticeError } {
+    let out: Map<str, JsonValue> = Map.new()
+    let coercions: Vec<str> = []
+
+    for spec in tool.params {
+        match raw_args.get_view_str(spec.name) {
+            .None => {
+                if spec.required {
+                    fail LatticeError.ValidationFailed {
+                        tool_id: tool.id.clone(),
+                        parameter: spec.name.clone(),
+                        message: "missing required parameter",
+                        hint: "provide '${spec.name}' of type ${spec.param_type.compact_sig()} (${spec.description})",
+                    }
+                } else if spec.default_repr is .Some(def) {
+                    if parse_default_literal(def, spec.param_type) is .Some(parsed) {
+                        out.insert(spec.name.clone(), move parsed)
+                        coercions.push("${spec.name}=default($def)")
+                    }
+                }
+            },
+            .Some(val) => {
+                let allow_soft_clamp = !spec.required && tool.annotations.read_only
+                let canon = canonicalize_value(
+                    tool.id,
+                    spec.name,
+                    val,
+                    spec.param_type,
+                    workspace_root,
+                    allow_soft_clamp,
+                    mut coercions,
+                )?
+                out.insert(spec.name.clone(), move canon)
+            },
+        }
+    }
+    CanonicalizedArgs { args: move out, coercions_applied: move coercions }
+}
+
+priv fn canonicalize_value(
+    tool_id: str,
+    param_name: str,
+    val: JsonValue,
+    expected: ParamType,
+    workspace_root: str,
+    allow_soft_clamp: bool,
+    mut coercions: Vec<str>,
+) -> JsonValue fails { LatticeError } {
+    // Unwrap singleton-array scalar glitch (`[2500] -> 2500`)
+    if !(expected is .Array(_) | .Object(_)) {
+        if val is .Array(items) && items.len() == 1 {
+            coercions.push("${param_name}:array[1]->scalar")
+            return canonicalize_value(
+                tool_id, param_name, items[0], expected, workspace_root, allow_soft_clamp, mut coercions,
+            )?
+        }
+    }
+
+    match expected {
+        .Str => match val {
+            .Str(s) => {
+                let trimmed = s.trim()
+                if trimmed != s { coercions.push("${param_name}:trimmed") }
+                JsonValue.Str(move trimmed)
+            },
+            .Int(n) => {
+                coercions.push("${param_name}:int->str")
+                JsonValue.Str("$n")
+            },
+            .Bool(b) => {
+                coercions.push("${param_name}:bool->str")
+                JsonValue.Str("$b")
+            },
+            _ => fail LatticeError.ValidationFailed {
+                tool_id: tool_id.clone(), parameter: param_name.clone(),
+                message: "expected string", hint: "pass a UTF-8 string value",
+            },
+        },
+        .Bool => match val {
+            .Bool(b) => JsonValue.Bool(b),
+            .Str(s) => {
+                let lc = to_ascii_lower(s.trim())
+                if lc == "true" || lc == "1" || lc == "yes" {
+                    coercions.push("${param_name}:str->bool(true)")
+                    JsonValue.Bool(true)
+                } else if lc == "false" || lc == "0" || lc == "no" {
+                    coercions.push("${param_name}:str->bool(false)")
+                    JsonValue.Bool(false)
+                } else {
+                    fail LatticeError.ValidationFailed {
+                        tool_id: tool_id.clone(), parameter: param_name.clone(),
+                        message: "cannot parse '$s' as boolean", hint: "use boolean true or false",
+                    }
+                }
+            },
+            .Int(0) => {
+                coercions.push("${param_name}:int->bool(false)")
+                JsonValue.Bool(false)
+            },
+            .Int(1) => {
+                coercions.push("${param_name}:int->bool(true)")
+                JsonValue.Bool(true)
+            },
+            _ => fail LatticeError.ValidationFailed {
+                tool_id: tool_id.clone(), parameter: param_name.clone(),
+                message: "expected boolean", hint: "use boolean true or false",
+            },
+        },
+        .Int { min, max } => {
+            let parsed: i64 = match val {
+                .Int(n) => n,
+                .Str(s) => {
+                    let t = s.trim()
+                    let n = try { std.num.parse_i64(t)? } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => fail LatticeError.ValidationFailed {
+                            tool_id: tool_id.clone(), parameter: param_name.clone(),
+                            message: "cannot parse '$t' as integer",
+                            hint: "provide integer matching ${expected.compact_sig()}",
+                        }
+                    }
+                    coercions.push("${param_name}:str->int")
+                    n
+                },
+                _ => fail LatticeError.ValidationFailed {
+                    tool_id: tool_id.clone(), parameter: param_name.clone(),
+                    message: "expected integer",
+                    hint: "provide integer matching ${expected.compact_sig()}",
+                },
+            }
+            let final_val = parsed
+            if min is .Some(lo) && final_val < lo {
+                if allow_soft_clamp {
+                    coercions.push("${param_name}:clamped(${final_val}->${lo})")
+                    final_val = lo
+                } else {
+                    fail LatticeError.ValidationFailed {
+                        tool_id: tool_id.clone(), parameter: param_name.clone(),
+                        message: "value $final_val below minimum $lo",
+                        hint: "provide integer >= $lo",
+                    }
+                }
+            }
+            if max is .Some(hi) && final_val > hi {
+                if allow_soft_clamp {
+                    coercions.push("${param_name}:clamped(${final_val}->${hi})")
+                    final_val = hi
+                } else {
+                    fail LatticeError.ValidationFailed {
+                        tool_id: tool_id.clone(), parameter: param_name.clone(),
+                        message: "value $final_val above maximum $hi",
+                        hint: "provide integer <= $hi",
+                    }
+                }
+            }
+            JsonValue.Int(final_val)
+        },
+        .Float => match val {
+            .Float(x) if std.f64.is_finite(x) => JsonValue.Float(x),
+            .Int(n) => {
+                coercions.push("${param_name}:int->f64")
+                JsonValue.Float(n.to_f64())
+            },
+            .Str(s) => {
+                let x = try { std.num.parse_f64(s.trim())? } catch {
+                    std.Malformed { .. } => fail LatticeError.ValidationFailed {
+                        tool_id: tool_id.clone(), parameter: param_name.clone(),
+                        message: "cannot parse '$s' as float", hint: "provide a finite decimal number",
+                    }
+                }
+                if !std.f64.is_finite(x) {
+                    fail LatticeError.ValidationFailed {
+                        tool_id: tool_id.clone(), parameter: param_name.clone(),
+                        message: "non-finite float", hint: "provide a finite decimal number",
+                    }
+                }
+                coercions.push("${param_name}:str->f64")
+                JsonValue.Float(x)
+            },
+            _ => fail LatticeError.ValidationFailed {
+                tool_id: tool_id.clone(), parameter: param_name.clone(),
+                message: "expected number", hint: "provide a finite number",
+            },
+        },
+        .Enum(allowed) => {
+            let .Some(raw) = val.as_str() else {
+                fail LatticeError.ValidationFailed {
+                    tool_id: tool_id.clone(), parameter: param_name.clone(),
+                    message: "expected enum string",
+                    hint: "allowed values: [${std.text.join(allowed, ", ")}]",
+                }
+            }
+            let trimmed = raw.trim()
+            if allowed.contains(trimmed) {
+                return JsonValue.Str(move trimmed)
+            }
+            for a in allowed {
+                if eq_ignore_ascii_case(a, trimmed) {
+                    coercions.push("${param_name}:case->${a}")
+                    return JsonValue.Str(a.clone())
+                }
+            }
+            fail LatticeError.ValidationFailed {
+                tool_id: tool_id.clone(), parameter: param_name.clone(),
+                message: "invalid enum value '$trimmed'",
+                hint: "choose one of: [${std.text.join(allowed, ", ")}]",
+            }
+        },
+        .Path { absolute_only } => {
+            let .Some(raw) = val.as_str() else {
+                fail LatticeError.ValidationFailed {
+                    tool_id: tool_id.clone(), parameter: param_name.clone(),
+                    message: "expected path string", hint: "pass a file path string",
+                }
+            }
+            let trimmed = raw.trim()
+            for seg in trimmed.split("/") {
+                if seg == ".." {
+                    fail LatticeError.ValidationFailed {
+                        tool_id: tool_id.clone(), parameter: param_name.clone(),
+                        message: "path traversal ('..') is forbidden",
+                        hint: "use a normalized path inside '$workspace_root'",
+                    }
+                }
+            }
+            if absolute_only && !trimmed.starts_with("/") {
+                let root = trim_trailing_slash(workspace_root)
+                let clean_rel = (try trimmed.strip_prefix("./")).ok() ?? trimmed.clone()
+                let resolved = "${root}/${clean_rel}"
+                coercions.push("${param_name}:rel->abs(${resolved})")
+                return JsonValue.Str(move resolved)
+            }
+            JsonValue.Str(move trimmed)
+        },
+        .Array(inner) => match val {
+            .Array(items) => {
+                let out: Vec<JsonValue> = Vec.with_capacity(items.len())
+                for i in 0u64..items.len() {
+                    let sub_name = "${param_name}[$i]"
+                    let c = canonicalize_value(
+                        tool_id, sub_name, items[i], inner.view(), workspace_root, false, mut coercions,
+                    )?
+                    out.push(move c)
+                }
+                JsonValue.Array(move out)
+            },
+            _ => fail LatticeError.ValidationFailed {
+                tool_id: tool_id.clone(), parameter: param_name.clone(),
+                message: "expected array",
+                hint: "provide an array of ${inner.view().compact_sig()}",
+            },
+        },
+        .Object(_) => match val {
+            .Object(m) => JsonValue.Object(m.clone()),
+            _ => fail LatticeError.ValidationFailed {
+                tool_id: tool_id.clone(), parameter: param_name.clone(),
+                message: "expected object", hint: "provide a JSON object",
+            },
+        },
+    }
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let end: u64 = s.len()
+    let bytes: [u8] = s
+    while end > 0 && bytes[end - 1] == '/' { end -= 1 }
+    let sl: view str = s[0..end]
+    sl.to_owned()
+}
+
+priv fn parse_default_literal(def: str, ty: ParamType) -> Option<JsonValue> {
+    let trimmed = strip_quotes_edge(def.trim())
+    match ty {
+        .Bool => if trimmed == "true" { .Some(JsonValue.Bool(true)) } else if trimmed == "false" { .Some(JsonValue.Bool(false)) } else { .None },
+        .Int { .. } => if (try std.num.parse_i64(trimmed)).ok() is .Some(n) { .Some(JsonValue.Int(n)) } else { .None },
+        .Float => if (try std.num.parse_f64(trimmed)).ok() is .Some(x) { .Some(JsonValue.Float(x)) } else { .None },
+        .Str | .Enum(_) | .Path { .. } => .Some(JsonValue.Str(move trimmed)),
+        _ => .None,
+    }
+}
+
+test "polyglot call parser handles json pythonic and hybrid calls" {
+    let py = parse_model_tool_calls(r#"<|tool_call_start|>[postgres.query_sql(sql="SELECT count(*) FROM orders", limit=50)]<|tool_call_end|>"#)
+    assert py.len() == 1
+    assert py[0].tool_id == "postgres.query_sql"
+    assert py[0].args.get_view_str("limit") is .Some(v) && v.as_i64() == .Some(50)
+
+    let hyb = parse_model_tool_calls(r#"orders.refund_order({"order_id":"ORD-1","amount_cents":[2500]})"#)
+    assert hyb.len() == 1
+    assert hyb[0].tool_id == "orders.refund_order"
+
+    assert resolve_tool_id("refund_order", ["orders.refund_order", "orders.get_order"]) == .Some("orders.refund_order")
+    assert resolve_tool_id("orders_get_order", ["orders.refund_order", "orders.get_order"]) == .Some("orders.get_order")
+}
+
+test "safety-stratified canonicalizer clamps optional read-only limits and rejects financial overflow" {
+    let read_tool = ToolDescriptor.new(
+        "vault", "unlock", "1.0.0", "Unlock signing key",
+        [
+            ParamSpec.required_param("path", ParamType.Path { absolute_only: true }, "Path"),
+            ParamSpec.optional_param("ttl_sec", ParamType.Int { min: .Some(1), max: .Some(600) }, .Some("120"), "TTL"),
+        ],
+        "Key", ToolAnnotations.read_only_local(), ToolSource.Native,
+    )
+    let raw: Map<str, JsonValue> = Map.new()
+    raw.insert("path", JsonValue.Str("./keys/sign.pem"))
+    raw.insert("ttl_sec", JsonValue.Array([JsonValue.Int(3600)]))
+    let canon = canonicalize_and_validate(read_tool, raw, "/workspace")?
+    assert canon.args.get_view_str("path") is .Some(p) && p.as_str() == .Some("/workspace/keys/sign.pem")
+    assert canon.args.get_view_str("ttl_sec") is .Some(t) && t.as_i64() == .Some(600)
+
+    let refund_tool = ToolDescriptor.new(
+        "orders", "refund", "1.0.0", "Refund order",
+        [ParamSpec.required_param("amount_cents", ParamType.Int { min: .Some(1), max: .Some(50000) }, "Cents")],
+        "Receipt", ToolAnnotations.external_write(), ToolSource.Native,
+    )
+    let bad: Map<str, JsonValue> = Map.new()
+    bad.insert("amount_cents", JsonValue.Int(999999))
+    assert (try canonicalize_and_validate(refund_tool, bad, "/workspace")) is .Err(LatticeError.ValidationFailed { .. })
+}

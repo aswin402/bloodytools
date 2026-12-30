@@ -1,0 +1,5 @@
+/bloodytools
+/libbloodytools.so
+/bloodytools.wasm
+*.profdata
+*.profraw

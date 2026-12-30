@@ -1,0 +1,711 @@
+namespace bloodytools
+
+// Canonical JSON AST, BPE token estimator, Security Product Lattice,
+// Typed Parameter Schemas, ToolDescriptor (ETDI SHA-256), WorldState, and ContextBudget.
+
+/// Deterministic JSON value AST. Object serialization always sorts keys
+/// lexicographically so every manifest hash & KV-cache wire prefix is byte-stable.
+@derive(Eq)
+pub enum JsonValue {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(str)
+    Array(Vec<JsonValue>)
+    Object(Map<str, JsonValue>)
+}
+
+pub fn json_object_empty() -> JsonValue {
+    JsonValue.Object(Map.new())
+}
+
+pub fn JsonValue.push_canonical_json(v: JsonValue, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_bytes(b"null"),
+        .Bool(b) => {
+            if b { out.push_bytes(b"true") } else { out.push_bytes(b"false") }
+        },
+        .Int(n) => out.push_i64(n),
+        .Float(x) => {
+            if std.f64.is_finite(x) {
+                let s = "$x"
+                out.push_str(s)
+                if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+                    out.push_bytes(b".0")
+                }
+            } else {
+                out.push_bytes(b"null")
+            }
+        },
+        .Str(s) => push_json_escaped(mut out, s),
+        .Array(items) => {
+            out.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0 { out.push_byte(',') }
+                items[i].push_canonical_json(mut out)
+            }
+            out.push_byte(']')
+        },
+        .Object(map) => {
+            out.push_byte('{')
+            let keys: Vec<str> = map.keys()
+            keys.sort()
+            for i in 0u64..keys.len() {
+                if i > 0 { out.push_byte(',') }
+                let k = keys[i]
+                push_json_escaped(mut out, k)
+                out.push_byte(':')
+                if map.get_view_str(k) is .Some(val) {
+                    val.push_canonical_json(mut out)
+                } else {
+                    out.push_bytes(b"null")
+                }
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+pub fn JsonValue.to_canonical_json(v: JsonValue) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    v.push_canonical_json(mut out)
+    out.to_str() ?? "null"
+}
+
+pub fn JsonValue.as_str(v: JsonValue) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn JsonValue.as_str_view(v: JsonValue) -> Option<view str> {
+    match v {
+        .Str(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+pub fn JsonValue.as_bool(v: JsonValue) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn JsonValue.as_i64(v: JsonValue) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+pub fn JsonValue.as_f64(v: JsonValue) -> Option<f64> {
+    match v {
+        .Float(x) => .Some(x),
+        .Int(n) => .Some(n.to_f64()),
+        _ => .None,
+    }
+}
+
+pub fn JsonValue.as_object_view(v: JsonValue) -> Option<view Map<str, JsonValue>> {
+    match v {
+        .Object(m) => .Some(m),
+        _ => .None,
+    }
+}
+
+pub fn JsonValue.as_array_view(v: JsonValue) -> Option<view Vec<JsonValue>> {
+    match v {
+        .Array(a) => .Some(a),
+        _ => .None,
+    }
+}
+
+/// Approximate BPE token estimator calibrated to real JSON/code/English ratios.
+pub fn estimate_tokens(text: str) -> u64 {
+    let bytes: [u8] = text
+    if bytes.len() == 0 {
+        return 0
+    }
+    let tokens: u64 = 0
+    let in_word = false
+    let word_len: u64 = 0
+
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if is_ascii_alnum(b) {
+            in_word = true
+            word_len += 1
+        } else {
+            if in_word {
+                tokens += (word_len + 3) / 4
+                in_word = false
+                word_len = 0
+            }
+            if !is_ascii_ws(b) {
+                tokens += 1
+            }
+        }
+    }
+    if in_word {
+        tokens += (word_len + 3) / 4
+    }
+    if tokens == 0 { 1 } else { tokens }
+}
+
+/// Formal Confidentiality join-semilattice: `Public < Internal < Secret`.
+@derive(Copy, Eq, Ord, Show)
+pub enum Confidentiality {
+    Public
+    Internal
+    Secret
+}
+
+pub fn Confidentiality.join(a: Confidentiality, b: Confidentiality) -> Confidentiality {
+    if a >= b { a } else { b }
+}
+
+/// Formal Integrity meet-semilattice: `Untrusted < Verified < Trusted`.
+@derive(Copy, Eq, Ord, Show)
+pub enum Integrity {
+    Untrusted
+    Verified
+    Trusted
+}
+
+pub fn Integrity.meet(a: Integrity, b: Integrity) -> Integrity {
+    if a <= b { a } else { b }
+}
+
+/// Security label pair `(Confidentiality, Integrity)` forming a product lattice (FIDES/CaMeL).
+@derive(Copy, Eq, Show)
+pub struct SecurityLabel {
+    pub confidentiality: Confidentiality
+    pub integrity: Integrity
+}
+
+pub const TRUSTED_PUBLIC: SecurityLabel = SecurityLabel {
+    confidentiality: Confidentiality.Public,
+    integrity: Integrity.Trusted,
+}
+
+pub const UNTRUSTED_EXTERNAL: SecurityLabel = SecurityLabel {
+    confidentiality: Confidentiality.Public,
+    integrity: Integrity.Untrusted,
+}
+
+pub const TRUSTED_SECRET: SecurityLabel = SecurityLabel {
+    confidentiality: Confidentiality.Secret,
+    integrity: Integrity.Trusted,
+}
+
+/// Combine two inputs: confidentiality rises (`join`), integrity falls (`meet`).
+pub fn SecurityLabel.combine(a: SecurityLabel, b: SecurityLabel) -> SecurityLabel {
+    SecurityLabel {
+        confidentiality: a.confidentiality.join(b.confidentiality),
+        integrity: a.integrity.meet(b.integrity),
+    }
+}
+
+@derive(Eq)
+pub enum ParamType {
+    Str
+    Int { min: Option<i64>, max: Option<i64> }
+    Float
+    Bool
+    Enum(Vec<str>)
+    Path { absolute_only: bool }
+    Array(Box<ParamType>)
+    Object(Vec<ParamSpec>)
+}
+
+@derive(Eq)
+pub struct ParamSpec {
+    pub name: str
+    pub param_type: ParamType
+    pub required: bool
+    pub default_repr: Option<str>
+    pub description: str
+}
+
+pub fn ParamType.compact_sig(t: ParamType) -> str {
+    match t {
+        .Str => "str",
+        .Int { min, max } => match (min, max) {
+            (.Some(lo), .Some(hi)) => "int[$lo..$hi]",
+            (.Some(lo), .None) => "int[$lo..]",
+            (.None, .Some(hi)) => "int[..$hi]",
+            (.None, .None) => "int",
+        },
+        .Float => "f64",
+        .Bool => "bool",
+        .Enum(vals) => std.text.join(vals, "|"),
+        .Path { absolute_only } => if absolute_only { "abs_path" } else { "path" },
+        .Array(inner) => "${inner.view().compact_sig()}[]",
+        .Object(fields) => {
+            let parts: Vec<str> = Vec.with_capacity(fields.len())
+            for f in fields {
+                parts.push(f.compact_sig())
+            }
+            let joined = std.text.join(parts, ",")
+            "{$joined}"
+        },
+    }
+}
+
+pub fn ParamType.to_json_schema(t: ParamType) -> JsonValue {
+    let map: Map<str, JsonValue> = Map.new()
+    match t {
+        .Str => map.insert("type", JsonValue.Str("string")),
+        .Int { min, max } => {
+            map.insert("type", JsonValue.Str("integer"))
+            if min is .Some(lo) { map.insert("minimum", JsonValue.Int(lo)) }
+            if max is .Some(hi) { map.insert("maximum", JsonValue.Int(hi)) }
+        },
+        .Float => map.insert("type", JsonValue.Str("number")),
+        .Bool => map.insert("type", JsonValue.Str("boolean")),
+        .Enum(vals) => {
+            map.insert("type", JsonValue.Str("string"))
+            let arr: Vec<JsonValue> = Vec.with_capacity(vals.len())
+            for v in vals { arr.push(JsonValue.Str(v.clone())) }
+            map.insert("enum", JsonValue.Array(move arr))
+        },
+        .Path { absolute_only } => {
+            map.insert("type", JsonValue.Str("string"))
+            if absolute_only { map.insert("pattern", JsonValue.Str("^/")) }
+        },
+        .Array(inner) => {
+            map.insert("type", JsonValue.Str("array"))
+            map.insert("items", inner.view().to_json_schema())
+        },
+        .Object(fields) => {
+            map.insert("type", JsonValue.Str("object"))
+            let props: Map<str, JsonValue> = Map.new()
+            let req: Vec<JsonValue> = []
+            for f in fields {
+                let pmap: Map<str, JsonValue> = match f.param_type.to_json_schema() {
+                    .Object(m) => m,
+                    _ => Map.new(),
+                }
+                pmap.insert("description", JsonValue.Str(f.description.clone()))
+                props.insert(f.name.clone(), JsonValue.Object(move pmap))
+                if f.required {
+                    req.push(JsonValue.Str(f.name.clone()))
+                }
+            }
+            map.insert("properties", JsonValue.Object(move props))
+            if !req.is_empty() {
+                map.insert("required", JsonValue.Array(move req))
+            }
+        },
+    }
+    JsonValue.Object(move map)
+}
+
+pub fn ParamSpec.required_param(name: str, move param_type: ParamType, description: str) -> ParamSpec {
+    ParamSpec {
+        name: name.clone(),
+        param_type,
+        required: true,
+        default_repr: .None,
+        description: description.clone(),
+    }
+}
+
+pub fn ParamSpec.optional_param(
+    name: str,
+    move param_type: ParamType,
+    default_repr: Option<str>,
+    description: str,
+) -> ParamSpec {
+    ParamSpec {
+        name: name.clone(),
+        param_type,
+        required: false,
+        default_repr: default_repr.clone(),
+        description: description.clone(),
+    }
+}
+
+pub fn ParamSpec.compact_sig(p: ParamSpec) -> str {
+    let opt = if p.required { "" } else { "?" }
+    let ty = p.param_type.compact_sig()
+    match p.default_repr {
+        .Some(def) => "${p.name}${opt}:${ty}=${def}",
+        .None => "${p.name}${opt}:${ty}",
+    }
+}
+
+@derive(Eq)
+pub enum ToolSource {
+    Native
+    Mcp { server: str }
+    Utcp { endpoint: str }
+    Skill { path: str }
+    A2a { agent: str }
+    Cli { binary: str }
+}
+
+pub fn ToolSource.canonical_tag(s: ToolSource) -> str {
+    match s {
+        .Native => "native",
+        .Mcp { server } => "mcp:$server",
+        .Utcp { endpoint } => "utcp:$endpoint",
+        .Skill { path } => "skill:$path",
+        .A2a { agent } => "a2a:$agent",
+        .Cli { binary } => "cli:$binary",
+    }
+}
+
+@derive(Copy, Eq, Ord, Show)
+pub enum SandboxTier {
+    None
+    Isolate
+    Wasi
+    MicroVm
+}
+
+@derive(Copy, Eq, Ord, Show)
+pub enum CostTier {
+    Free
+    Low
+    Medium
+    High
+}
+
+pub fn CostTier.rank(c: CostTier) -> u8 {
+    match c {
+        .Free => 0u8,
+        .Low => 1u8,
+        .Medium => 2u8,
+        .High => 3u8,
+    }
+}
+
+@derive(Eq)
+pub struct ToolAnnotations {
+    pub read_only: bool
+    pub concurrency_safe: bool
+    pub idempotent: bool
+    pub destructive: bool
+    pub external_egress: bool
+    pub cost_tier: CostTier
+    pub sandbox_tier: SandboxTier
+    pub required_scopes: Vec<str>
+    pub min_input_integrity: Integrity
+    pub output_confidentiality: Confidentiality
+    pub output_integrity: Integrity
+}
+
+pub fn ToolAnnotations.read_only_local() -> ToolAnnotations {
+    ToolAnnotations {
+        read_only: true,
+        concurrency_safe: true,
+        idempotent: true,
+        destructive: false,
+        external_egress: false,
+        cost_tier: CostTier.Free,
+        sandbox_tier: SandboxTier.None,
+        required_scopes: ["read:workspace"],
+        min_input_integrity: Integrity.Untrusted,
+        output_confidentiality: Confidentiality.Internal,
+        output_integrity: Integrity.Verified,
+    }
+}
+
+pub fn ToolAnnotations.mutating_local() -> ToolAnnotations {
+    ToolAnnotations {
+        read_only: false,
+        concurrency_safe: false,
+        idempotent: false,
+        destructive: false,
+        external_egress: false,
+        cost_tier: CostTier.Low,
+        sandbox_tier: SandboxTier.MicroVm,
+        required_scopes: ["write:workspace"],
+        min_input_integrity: Integrity.Verified,
+        output_confidentiality: Confidentiality.Internal,
+        output_integrity: Integrity.Verified,
+    }
+}
+
+pub fn ToolAnnotations.external_read() -> ToolAnnotations {
+    ToolAnnotations {
+        read_only: true,
+        concurrency_safe: true,
+        idempotent: true,
+        destructive: false,
+        external_egress: true,
+        cost_tier: CostTier.Low,
+        sandbox_tier: SandboxTier.Isolate,
+        required_scopes: ["read:network"],
+        min_input_integrity: Integrity.Verified,
+        output_confidentiality: Confidentiality.Public,
+        output_integrity: Integrity.Untrusted,
+    }
+}
+
+pub fn ToolAnnotations.external_write() -> ToolAnnotations {
+    ToolAnnotations {
+        read_only: false,
+        concurrency_safe: false,
+        idempotent: false,
+        destructive: true,
+        external_egress: true,
+        cost_tier: CostTier.Medium,
+        sandbox_tier: SandboxTier.Isolate,
+        required_scopes: ["write:external"],
+        min_input_integrity: Integrity.Trusted,
+        output_confidentiality: Confidentiality.Internal,
+        output_integrity: Integrity.Untrusted,
+    }
+}
+
+pub fn ToolAnnotations.with_scopes(move a: ToolAnnotations, scopes: [str]) -> ToolAnnotations {
+    let out: Vec<str> = Vec.with_capacity(scopes.len())
+    for s in scopes { out.push(s.clone()) }
+    ToolAnnotations { required_scopes: move out, ..a }
+}
+
+/// Normalized universal descriptor for every tool in `BloodyTools`.
+@derive(Eq)
+pub struct ToolDescriptor {
+    pub id: str
+    pub version: str
+    pub r#namespace: str
+    pub name: str
+    pub description: str
+    pub synthetic_queries: Vec<str>
+    pub anti_patterns: Vec<str>
+    pub params: Vec<ParamSpec>
+    pub return_type: str
+    pub input_examples: Vec<Map<str, JsonValue>>
+    pub preconditions: Vec<str>
+    pub add_effects: Vec<str>
+    pub del_effects: Vec<str>
+    pub annotations: ToolAnnotations
+    pub source: ToolSource
+    pub content_hash: str
+}
+
+pub fn ToolDescriptor.new(
+    ns: str,
+    name: str,
+    version: str,
+    description: str,
+    move params: Vec<ParamSpec>,
+    return_type: str,
+    move annotations: ToolAnnotations,
+    move source: ToolSource,
+) -> ToolDescriptor {
+    let desc = ToolDescriptor {
+        id: "${ns}.${name}",
+        version: version.clone(),
+        r#namespace: ns.clone(),
+        name: name.clone(),
+        description: description.clone(),
+        synthetic_queries: [],
+        anti_patterns: [],
+        params,
+        return_type: return_type.clone(),
+        input_examples: [],
+        preconditions: [],
+        add_effects: [],
+        del_effects: [],
+        annotations,
+        source,
+        content_hash: "",
+    }
+    desc.recompute_hash()
+    desc
+}
+
+pub fn ToolDescriptor.with_synthetic_queries(move d: ToolDescriptor, queries: [str]) -> ToolDescriptor {
+    let out: Vec<str> = Vec.with_capacity(queries.len())
+    for q in queries { out.push(q.clone()) }
+    d.synthetic_queries = move out
+    d.recompute_hash()
+    d
+}
+
+pub fn ToolDescriptor.with_anti_patterns(move d: ToolDescriptor, anti: [str]) -> ToolDescriptor {
+    let out: Vec<str> = Vec.with_capacity(anti.len())
+    for a in anti { out.push(a.clone()) }
+    d.anti_patterns = move out
+    d.recompute_hash()
+    d
+}
+
+pub fn ToolDescriptor.with_preconditions(move d: ToolDescriptor, pre: [str]) -> ToolDescriptor {
+    let out: Vec<str> = Vec.with_capacity(pre.len())
+    for p in pre { out.push(p.clone()) }
+    d.preconditions = move out
+    d.recompute_hash()
+    d
+}
+
+pub fn ToolDescriptor.with_effects(move d: ToolDescriptor, add: [str], del: [str]) -> ToolDescriptor {
+    let adds: Vec<str> = Vec.with_capacity(add.len())
+    for a in add { adds.push(a.clone()) }
+    let dels: Vec<str> = Vec.with_capacity(del.len())
+    for x in del { dels.push(x.clone()) }
+    d.add_effects = move adds
+    d.del_effects = move dels
+    d.recompute_hash()
+    d
+}
+
+pub fn ToolDescriptor.with_example(move d: ToolDescriptor, move example: Map<str, JsonValue>) -> ToolDescriptor {
+    d.input_examples.push(move example)
+    d.recompute_hash()
+    d
+}
+
+/// Standard verbose OpenAI/MCP JSON Schema representation.
+pub fn ToolDescriptor.to_verbose_json_schema(d: ToolDescriptor) -> str {
+    let root: Map<str, JsonValue> = Map.new()
+    root.insert("type", JsonValue.Str("function"))
+
+    let func: Map<str, JsonValue> = Map.new()
+    func.insert("name", JsonValue.Str(d.id.clone()))
+    func.insert("description", JsonValue.Str(d.description.clone()))
+    func.insert("parameters", ParamType.Object(d.params.clone()).to_json_schema())
+    root.insert("function", JsonValue.Object(move func))
+
+    JsonValue.Object(move root).to_canonical_json()
+}
+
+/// Recomputes deterministic SHA-256 manifest digest (ETDI pinning).
+pub fn ToolDescriptor.recompute_hash(mut d: ToolDescriptor) {
+    let canonical: Map<str, JsonValue> = Map.new()
+    canonical.insert("id", JsonValue.Str(d.id.clone()))
+    canonical.insert("version", JsonValue.Str(d.version.clone()))
+    canonical.insert("description", JsonValue.Str(d.description.clone()))
+    canonical.insert("source", JsonValue.Str(d.source.canonical_tag()))
+    canonical.insert("parameters", ParamType.Object(d.params.clone()).to_json_schema())
+
+    let pre_arr: Vec<JsonValue> = Vec.with_capacity(d.preconditions.len())
+    for p in d.preconditions { pre_arr.push(JsonValue.Str(p.clone())) }
+    canonical.insert("preconditions", JsonValue.Array(move pre_arr))
+
+    let add_arr: Vec<JsonValue> = Vec.with_capacity(d.add_effects.len())
+    for a in d.add_effects { add_arr.push(JsonValue.Str(a.clone())) }
+    canonical.insert("add_effects", JsonValue.Array(move add_arr))
+
+    canonical.insert("read_only", JsonValue.Bool(d.annotations.read_only))
+    canonical.insert("destructive", JsonValue.Bool(d.annotations.destructive))
+    canonical.insert("external_egress", JsonValue.Bool(d.annotations.external_egress))
+    d.content_hash = sha256_hex(JsonValue.Object(move canonical).to_canonical_json())
+}
+
+pub fn ToolDescriptor.verbose_json_tokens(d: ToolDescriptor) -> u64 {
+    estimate_tokens(d.to_verbose_json_schema())
+}
+
+/// Symbolic world state used by the formal logic precondition lattice.
+@derive(Eq)
+pub struct WorldState {
+    pub predicates: Set<str>
+    pub granted_scopes: Set<str>
+    pub read_only_mode: bool
+}
+
+pub fn WorldState.new() -> WorldState {
+    WorldState {
+        predicates: Set.new(),
+        granted_scopes: Set.new(),
+        read_only_mode: false,
+    }
+}
+
+pub fn WorldState.with_predicates(move w: WorldState, preds: [str]) -> WorldState {
+    for p in preds { let _ = w.predicates.insert(p.clone()) }
+    w
+}
+
+pub fn WorldState.with_scopes(move w: WorldState, scopes: [str]) -> WorldState {
+    for s in scopes { let _ = w.granted_scopes.insert(s.clone()) }
+    w
+}
+
+pub fn WorldState.with_read_only(move w: WorldState, ro: bool) -> WorldState {
+    w.read_only_mode = ro
+    w
+}
+
+pub fn WorldState.has(w: WorldState, predicate: str) -> bool {
+    w.predicates.contains(predicate)
+}
+
+pub fn WorldState.apply_effects(mut w: WorldState, add: [str], del: [str]) {
+    for d in del { let _ = w.predicates.remove(d) }
+    for a in add { let _ = w.predicates.insert(a.clone()) }
+}
+
+/// Unified model-agnostic context budget (treats 4K SLMs & 128K LLMs uniformly).
+@derive(Copy, Eq)
+pub struct ContextBudget {
+    pub window_tokens: u64
+    pub max_tool_tokens: u64
+    pub min_tools: u64
+    pub max_tools: u64
+}
+
+pub fn ContextBudget.from_window(window_tokens: u64) -> ContextBudget {
+    let raw: u64 = std.f64.round(window_tokens.to_f64() * 0.12).to_u64()
+    let clamped: u64 = std.num.clamp(raw, 380u64, 2400u64)
+    let max_tools: u64 = if window_tokens <= 4096 {
+        7
+    } else if window_tokens <= 16384 {
+        10
+    } else {
+        12
+    }
+    ContextBudget {
+        window_tokens,
+        max_tool_tokens: clamped,
+        min_tools: 1,
+        max_tools,
+    }
+}
+
+pub fn ContextBudget.slm_4k() -> ContextBudget {
+    ContextBudget.from_window(4096)
+}
+
+pub fn ContextBudget.slm_8k() -> ContextBudget {
+    ContextBudget.from_window(8192)
+}
+
+pub fn ContextBudget.llm_128k() -> ContextBudget {
+    ContextBudget.from_window(128000)
+}
+
+test "canonical json sorts keys deterministically" {
+    let a: Map<str, JsonValue> = Map.new()
+    a.insert("z", JsonValue.Int(1))
+    a.insert("a", JsonValue.Bool(true))
+
+    let b: Map<str, JsonValue> = Map.new()
+    b.insert("a", JsonValue.Bool(true))
+    b.insert("z", JsonValue.Int(1))
+
+    assert JsonValue.Object(move a).to_canonical_json() == JsonValue.Object(move b).to_canonical_json()
+    assert JsonValue.Float(3.0).to_canonical_json() == "3.0"
+}
+
+test "security label lattice combines monotonically" {
+    let combined = TRUSTED_SECRET.combine(UNTRUSTED_EXTERNAL)
+    assert combined.confidentiality == Confidentiality.Secret
+    assert combined.integrity == Integrity.Untrusted
+}
+
+test "context budget keeps SLM and LLM in Goldilocks band" {
+    let slm = ContextBudget.slm_4k()
+    let llm = ContextBudget.llm_128k()
+    assert slm.max_tool_tokens <= 600
+    assert llm.max_tools <= 12
+    assert slm.min_tools >= 1
+}

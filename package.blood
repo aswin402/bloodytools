@@ -1,0 +1,7 @@
+Package {
+    name: "bloodytools"
+    entry: "bloodytools.main"
+    ffi: Ffi {
+        symbols: ["bt_*"]
+    }
+}

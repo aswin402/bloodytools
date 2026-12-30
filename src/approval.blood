@@ -1,0 +1,363 @@
+namespace bloodytools
+
+// Layer 5b: Cryptographic Human-in-the-Loop Approval Kernel.
+// - Exact argument binding: `args_hash = sha256("{tool_id}|{canonical_args_json}")`
+// - Single-use consumption (`Approved -> Consumed`) defeating replay attacks
+// - Blood-native `linear struct OneShotApproval` for compile-time single-use enforcement
+// - Strict `Deny > Ask` dominance (tokens can NEVER bypass Deny, MiniScope, or IFC).
+
+@derive(Eq)
+pub enum ApprovalStatus {
+    Pending
+    Approved { approver: str, token_hash: str }
+    Denied { approver: str, reason: str }
+    Consumed { approver: str }
+}
+
+pub fn ApprovalStatus.label(s: ApprovalStatus) -> str {
+    match s {
+        .Pending => "pending",
+        .Approved { .. } => "approved",
+        .Denied { .. } => "denied",
+        .Consumed { .. } => "consumed",
+    }
+}
+
+/// Blood-native compile-time single-use approval token (`linear struct`):
+/// cannot be cloned, copied, duplicated, or silently dropped without consuming!
+pub linear struct OneShotApproval {
+    pub ticket_id: str
+    pub tool_id: str
+    pub args_hash: str
+    pub approver: str
+}
+
+/// Consumes a compile-time `OneShotApproval` against `(tool_id, canonical_args)`,
+/// verifying exact cryptographic argument binding and yielding an `ApprovalReceipt`.
+pub fn consume_linear_approval(
+    move tok: OneShotApproval,
+    tool_id: str,
+    canonical_args: Map<str, JsonValue>,
+) -> ApprovalReceipt fails { LatticeError } {
+    let OneShotApproval { ticket_id, tool_id: pinned_tool, args_hash: pinned_hash, approver } = tok
+    let live_hash = compute_args_hash(tool_id, canonical_args)
+    if pinned_tool != tool_id || pinned_hash != live_hash {
+        fail LatticeError.PolicyDenied {
+            tool_id: tool_id.clone(),
+            rule: "approval-args-mismatch",
+            reason: "linear approval '$ticket_id' is pinned to different tool/arguments",
+        }
+    }
+    ApprovalReceipt {
+        ticket_id: move ticket_id,
+        approver: move approver,
+        args_hash: move live_hash,
+    }
+}
+
+/// Explicitly revokes/discards a `OneShotApproval` without executing.
+pub fn cancel_linear_approval(move tok: OneShotApproval) {
+    let OneShotApproval { ticket_id, tool_id, args_hash, approver } = tok
+    let _ = ticket_id
+    let _ = tool_id
+    let _ = args_hash
+    let _ = approver
+}
+
+pub struct ApprovalTicket {
+    pub ticket_id: str
+    pub tool_id: str
+    pub args_hash: str
+    pub rule: str
+    pub reason: str
+    pub status: ApprovalStatus
+}
+
+pub fn ApprovalTicket.to_json_value(t: ApprovalTicket) -> JsonValue {
+    let m: Map<str, JsonValue> = Map.new()
+    m.insert("ticket_id", JsonValue.Str(t.ticket_id.clone()))
+    m.insert("tool_id", JsonValue.Str(t.tool_id.clone()))
+    m.insert("args_hash", JsonValue.Str(t.args_hash.clone()))
+    m.insert("rule", JsonValue.Str(t.rule.clone()))
+    m.insert("reason", JsonValue.Str(t.reason.clone()))
+    m.insert("status", JsonValue.Str(t.status.label()))
+    match t.status {
+        .Approved { approver, .. } => m.insert("approver", JsonValue.Str(approver.clone())),
+        .Consumed { approver } => m.insert("approver", JsonValue.Str(approver.clone())),
+        .Denied { approver, reason } => {
+            m.insert("approver", JsonValue.Str(approver.clone()))
+            m.insert("deny_reason", JsonValue.Str(reason.clone()))
+        },
+        .Pending => (),
+    }
+    JsonValue.Object(move m)
+}
+
+pub struct ApprovalReceipt {
+    pub ticket_id: str
+    pub approver: str
+    pub args_hash: str
+}
+
+/// Computes canonical SHA-256 commitment over `(tool_id, canonical_args)`.
+pub fn compute_args_hash(tool_id: str, canonical_args: Map<str, JsonValue>) -> str {
+    let canon = JsonValue.Object(canonical_args.clone()).to_canonical_json()
+    sha256_hex("${tool_id}|${canon}")
+}
+
+/// Deterministic, single-use human-in-the-loop approval store.
+pub struct ApprovalStore {
+    tickets: std.OrderedMap<str, ApprovalTicket>
+    token_hash_to_ticket: Map<str, str>
+    next_seq: u64
+}
+
+pub fn ApprovalStore.new() -> ApprovalStore {
+    ApprovalStore {
+        tickets: std.OrderedMap.new(),
+        token_hash_to_ticket: Map.new(),
+        next_seq: 0,
+    }
+}
+
+pub fn ApprovalStore.request_approval(
+    mut store: ApprovalStore,
+    tool_id: str,
+    canonical_args: Map<str, JsonValue>,
+    rule: str,
+    reason: str,
+) -> ApprovalTicket {
+    store.next_seq += 1
+    let args_hash = compute_args_hash(tool_id, canonical_args)
+    let short_len = std.num.min(10u64, args_hash.len())
+    let short: view str = args_hash[0..short_len]
+    let ticket_id = "apr_${store.next_seq}_${short}"
+
+    let ticket = ApprovalTicket {
+        ticket_id: ticket_id.clone(),
+        tool_id: tool_id.clone(),
+        args_hash: move args_hash,
+        rule: rule.clone(),
+        reason: reason.clone(),
+        status: ApprovalStatus.Pending,
+    }
+    store.tickets.insert(move ticket_id, ticket.clone())
+    ticket
+}
+
+/// Approves a pending ticket and mints a single-use cryptographic approval token.
+pub fn ApprovalStore.approve(
+    mut store: ApprovalStore,
+    ticket_id: str,
+    approver: str,
+) -> str fails { LatticeError } {
+    let .Some(ticket) = store.tickets.remove(ticket_id) else {
+        fail LatticeError.InvalidConfig { message: "approval ticket '$ticket_id' not found" }
+    }
+    if !(ticket.status is .Pending) {
+        let tid = ticket.tool_id.clone()
+        let lbl = ticket.status.label()
+        store.tickets.insert(ticket_id.clone(), move ticket)
+        fail LatticeError.PolicyDenied {
+            tool_id: move tid,
+            rule: "approval-state",
+            reason: "ticket '$ticket_id' is already '$lbl', cannot approve",
+        }
+    }
+
+    let seed = "tl-approve|${ticket.ticket_id}|${ticket.tool_id}|${ticket.args_hash}|${approver}"
+    let digest = sha256_hex(seed)
+    let prefix: view str = digest[0..24]
+    let token = "tl_apr_${ticket.ticket_id}_${prefix}"
+    let token_hash = sha256_hex(token)
+
+    let updated = ApprovalTicket {
+        ticket_id: ticket.ticket_id.clone(),
+        tool_id: ticket.tool_id,
+        args_hash: ticket.args_hash,
+        rule: ticket.rule,
+        reason: ticket.reason,
+        status: ApprovalStatus.Approved {
+            approver: approver.clone(),
+            token_hash: token_hash.clone(),
+        },
+    }
+    store.token_hash_to_ticket.insert(move token_hash, ticket_id.clone())
+    store.tickets.insert(ticket_id.clone(), move updated)
+    token
+}
+
+/// Approves a pending ticket and mints a Blood-native compile-time `linear` `OneShotApproval`.
+pub fn ApprovalStore.approve_linear(
+    mut store: ApprovalStore,
+    ticket_id: str,
+    approver: str,
+) -> OneShotApproval fails { LatticeError } {
+    let tok_str = store.approve(ticket_id, approver)?
+    let _ = tok_str
+    let .Some(ticket) = store.tickets.get_view(ticket_id) else {
+        fail LatticeError.InvalidConfig { message: "approval ticket '$ticket_id' not found" }
+    }
+    OneShotApproval {
+        ticket_id: ticket.ticket_id.clone(),
+        tool_id: ticket.tool_id.clone(),
+        args_hash: ticket.args_hash.clone(),
+        approver: approver.clone(),
+    }
+}
+
+pub fn ApprovalStore.deny(
+    mut store: ApprovalStore,
+    ticket_id: str,
+    approver: str,
+    reason: str,
+) fails { LatticeError } {
+    let .Some(ticket) = store.tickets.remove(ticket_id) else {
+        fail LatticeError.InvalidConfig { message: "approval ticket '$ticket_id' not found" }
+    }
+    if !(ticket.status is .Pending) {
+        let tid = ticket.tool_id.clone()
+        let lbl = ticket.status.label()
+        store.tickets.insert(ticket_id.clone(), move ticket)
+        fail LatticeError.PolicyDenied {
+            tool_id: move tid,
+            rule: "approval-state",
+            reason: "ticket '$ticket_id' is already '$lbl', cannot deny",
+        }
+    }
+    let updated = ApprovalTicket {
+        ticket_id: ticket.ticket_id,
+        tool_id: ticket.tool_id,
+        args_hash: ticket.args_hash,
+        rule: ticket.rule,
+        reason: ticket.reason,
+        status: ApprovalStatus.Denied {
+            approver: approver.clone(),
+            reason: reason.clone(),
+        },
+    }
+    store.tickets.insert(ticket_id.clone(), move updated)
+}
+
+/// Verifies a single-use approval token against `(tool_id, canonical_args)` and consumes it.
+pub fn ApprovalStore.verify_and_consume(
+    mut store: ApprovalStore,
+    token: str,
+    tool_id: str,
+    canonical_args: Map<str, JsonValue>,
+) -> ApprovalReceipt fails { LatticeError } {
+    let tok_hash = sha256_hex(token.trim())
+    let .Some(ticket_id) = store.token_hash_to_ticket.get_cloned_str(tok_hash) else {
+        fail LatticeError.PolicyDenied {
+            tool_id: tool_id.clone(),
+            rule: "approval-invalid",
+            reason: "unknown or forged approval token",
+        }
+    }
+    let .Some(ticket) = store.tickets.remove(ticket_id) else {
+        fail LatticeError.PolicyDenied {
+            tool_id: tool_id.clone(),
+            rule: "approval-missing",
+            reason: "approval ticket missing",
+        }
+    }
+
+    let approver: str = match ticket.status {
+        .Approved { approver, .. } => approver.clone(),
+        .Consumed { .. } => {
+            store.tickets.insert(ticket_id.clone(), move ticket)
+            fail LatticeError.PolicyDenied {
+                tool_id: tool_id.clone(),
+                rule: "approval-replay",
+                reason: "approval token for '$ticket_id' was already consumed",
+            }
+        },
+        .Denied { reason, .. } => {
+            let r_copy = reason.clone()
+            store.tickets.insert(ticket_id.clone(), move ticket)
+            fail LatticeError.PolicyDenied {
+                tool_id: tool_id.clone(),
+                rule: "approval-denied",
+                reason: "ticket '$ticket_id' was denied: $r_copy",
+            }
+        },
+        .Pending => {
+            store.tickets.insert(ticket_id.clone(), move ticket)
+            fail LatticeError.PolicyDenied {
+                tool_id: tool_id.clone(),
+                rule: "approval-pending",
+                reason: "ticket '$ticket_id' is still pending human approval",
+            }
+        },
+    }
+
+    let live_hash = compute_args_hash(tool_id, canonical_args)
+    if ticket.tool_id != tool_id || ticket.args_hash != live_hash {
+        store.tickets.insert(ticket_id.clone(), move ticket)
+        fail LatticeError.PolicyDenied {
+            tool_id: tool_id.clone(),
+            rule: "approval-args-mismatch",
+            reason: "approval token '$ticket_id' is cryptographically pinned to different tool/arguments (parameter-swap blocked)",
+        }
+    }
+
+    let consumed = ApprovalTicket {
+        ticket_id: ticket.ticket_id,
+        tool_id: ticket.tool_id,
+        args_hash: ticket.args_hash,
+        rule: ticket.rule,
+        reason: ticket.reason,
+        status: ApprovalStatus.Consumed { approver: approver.clone() },
+    }
+    store.tickets.insert(ticket_id.clone(), move consumed)
+    ApprovalReceipt {
+        ticket_id: move ticket_id,
+        approver: move approver,
+        args_hash: move live_hash,
+    }
+}
+
+pub fn ApprovalStore.get_view(store: ApprovalStore, ticket_id: str) -> Option<view ApprovalTicket> {
+    store.tickets.get_view(ticket_id)
+}
+
+pub fn ApprovalStore.list_json(store: ApprovalStore) -> JsonValue {
+    let items: Vec<JsonValue> = Vec.with_capacity(store.tickets.len())
+    for i in 0u64..store.tickets.len() {
+        if store.tickets.value_view_at(i) is .Some(t) {
+            items.push(t.to_json_value())
+        }
+    }
+    let m: Map<str, JsonValue> = Map.new()
+    m.insert("count", JsonValue.Int(items.len().to_i64()))
+    m.insert("tickets", JsonValue.Array(move items))
+    JsonValue.Object(move m)
+}
+
+test "approval store blocks parameter-swap and replay and linear token enforces single use" {
+    let store = ApprovalStore.new()
+    let args: Map<str, JsonValue> = Map.new()
+    args.insert("order_id", JsonValue.Str("ORD-100"))
+    args.insert("amount_cents", JsonValue.Int(2500))
+
+    let ticket = store.request_approval("orders.refund_order", args, "default-safe-ask", "financial mutation")
+    let token = store.approve(ticket.ticket_id, "finance-lead@acme.com")?
+
+    // Attack 1: Parameter swap (`2500 -> 4999`)
+    let tampered = args.clone()
+    tampered.insert("amount_cents", JsonValue.Int(4999))
+    assert (try store.verify_and_consume(token, "orders.refund_order", tampered)) is .Err(LatticeError.PolicyDenied { .. })
+
+    // Valid execution
+    let rcpt = store.verify_and_consume(token, "orders.refund_order", args)?
+    assert rcpt.approver == "finance-lead@acme.com"
+
+    // Attack 2: Replay
+    assert (try store.verify_and_consume(token, "orders.refund_order", args)) is .Err(LatticeError.PolicyDenied { .. })
+
+    // Linear OneShotApproval compile-time single-use token
+    let t2 = store.request_approval("orders.refund_order", args, "default-safe-ask", "linear check")
+    let lin = store.approve_linear(t2.ticket_id, "ops@acme.com")?
+    let rcpt2 = consume_linear_approval(move lin, "orders.refund_order", args)?
+    assert rcpt2.approver == "ops@acme.com"
+}

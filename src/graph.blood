@@ -1,0 +1,227 @@
+namespace bloodytools
+
+// Layer 2b: Directed Markov Tool Transition Graph (`ToolNet`) +
+// Beta-Bernoulli Bayesian Reliability Circuit Breaker.
+//
+// Adjacency-map layout (`Map<str, Map<str, f64>>`) makes transition priors
+// and successor prediction O(out-degree) instead of O(|E|).
+
+@derive(Copy)
+pub struct ToolHealthStats {
+    pub alpha: f64
+    pub beta: f64
+    pub consecutive_failures: u32
+}
+
+pub fn ToolHealthStats.default_stats() -> ToolHealthStats {
+    // Optimistic Beta(3.0, 0.5) prior -> initial health ~0.857.
+    ToolHealthStats { alpha: 3.0, beta: 0.5, consecutive_failures: 0u32 }
+}
+
+pub fn ToolHealthStats.posterior_mean(s: ToolHealthStats) -> f64 {
+    s.alpha / (s.alpha + s.beta)
+}
+
+pub fn ToolHealthStats.is_circuit_open(s: ToolHealthStats) -> bool {
+    s.consecutive_failures >= 3u32 && s.posterior_mean() < 0.35
+}
+
+pub struct ToolTransitionGraph {
+    /// Adjacency list: `from_tool -> (to_tool -> weight)`.
+    edges: Map<str, Map<str, f64>>
+    /// Per-tool Bayesian reliability posterior.
+    health: Map<str, ToolHealthStats>
+}
+
+pub fn ToolTransitionGraph.new() -> ToolTransitionGraph {
+    ToolTransitionGraph {
+        edges: Map.new(),
+        health: Map.new(),
+    }
+}
+
+pub fn ToolTransitionGraph.add_prior_edge(mut g: ToolTransitionGraph, r#from: str, to: str, weight: f64) {
+    if weight <= 0.0 { return }
+    let inner: Map<str, f64> = g.edges.remove(r#from) ?? Map.new()
+    let prev: f64 = inner.get_cloned_str(to) ?? 0.0
+    inner.insert(to.clone(), prev + weight)
+    g.edges.insert(r#from.clone(), move inner)
+}
+
+/// Online update after executing `tool_id` following optional `prev_tool`.
+pub fn ToolTransitionGraph.record_outcome(
+    mut g: ToolTransitionGraph,
+    prev_tool: Option<str>,
+    tool_id: str,
+    success: bool,
+) {
+    let stats: ToolHealthStats = g.health.get_cloned_str(tool_id) ?? ToolHealthStats.default_stats()
+    if success {
+        stats.alpha += 1.0
+        stats.consecutive_failures = 0u32
+    } else {
+        stats.beta += 1.5
+        if stats.consecutive_failures < 1_000_000u32 {
+            stats.consecutive_failures += 1u32
+        }
+    }
+    g.health.insert(tool_id.clone(), stats)
+
+    if prev_tool is .Some(prev) {
+        let inner: Map<str, f64> = g.edges.remove(prev) ?? Map.new()
+        let prev_w: f64 = inner.get_cloned_str(tool_id) ?? 0.0
+        let next_w: f64 = if success { (prev_w * 0.95) + 1.0 } else { prev_w * 0.5 }
+        inner.insert(tool_id.clone(), next_w)
+        g.edges.insert(prev.clone(), move inner)
+    }
+}
+
+pub fn ToolTransitionGraph.health_score(g: ToolTransitionGraph, tool_id: str) -> f64 {
+    let stats: ToolHealthStats = g.health.get_cloned_str(tool_id) ?? ToolHealthStats.default_stats()
+    if stats.is_circuit_open() {
+        stats.posterior_mean() * 0.25
+    } else {
+        stats.posterior_mean()
+    }
+}
+
+pub fn ToolTransitionGraph.is_circuit_open(g: ToolTransitionGraph, tool_id: str) -> bool {
+    if g.health.get_cloned_str(tool_id) is .Some(st) {
+        st.is_circuit_open()
+    } else {
+        false
+    }
+}
+
+/// Laplace-smoothed Markov transition probability `P(candidate | prev_tool)` in `[0, 1]`.
+pub fn ToolTransitionGraph.transition_prior(
+    g: ToolTransitionGraph,
+    prev_tool: Option<str>,
+    candidate: str,
+) -> f64 {
+    let .Some(prev) = prev_tool else { return 0.0 }
+    let .Some(out_map) = g.edges.get_view_str(prev) else { return 0.0 }
+    let direct: f64 = out_map.get_cloned_str(candidate) ?? 0.0
+    if direct <= 1e-9 { return 0.0 }
+    let out_sum: f64 = 0.0
+    let vals: [f64] = out_map.values_view()
+    for i in 0u64..vals.len() { out_sum += vals[i] }
+    if out_sum <= 1e-9 { return 0.0 }
+    let prob: f64 = (direct + 0.25) / (out_sum + 1.0)
+    std.f64.clamp(prob * g.health_score(candidate), 0.0, 1.0)
+}
+
+/// Returns top-`k` predicted next tools given `prev_tool` (for speculative prefetch & funnel seeding).
+pub fn ToolTransitionGraph.top_successors(g: ToolTransitionGraph, prev_tool: str, k: u64) -> Vec<(str, f64)> {
+    let .Some(out_map) = g.edges.get_view_str(prev_tool) else { return [] }
+    let keys: [str] = out_map.keys_view()
+    let out: Vec<(str, f64)> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let to_id = keys[i]
+        let p = g.transition_prior(.Some(prev_tool.clone()), to_id)
+        out.push((to_id.clone(), p))
+    }
+    out.sort_by { a, b =>
+        if a.1 > b.1 {
+            Ordering.Less
+        } else if a.1 < b.1 {
+            Ordering.Greater
+        } else {
+            a.0.cmp(b.0)
+        }
+    }
+    if k < out.len() { out.truncate(k) }
+    out
+}
+
+pub fn ToolTransitionGraph.to_json_value(g: ToolTransitionGraph) -> JsonValue {
+    let root: Map<str, JsonValue> = Map.new()
+    let edges_arr: Vec<JsonValue> = []
+
+    let from_keys: Vec<str> = g.edges.keys()
+    from_keys.sort()
+    for fk in from_keys {
+        if g.edges.get_view_str(fk) is .Some(inner) {
+            let to_keys: Vec<str> = inner.keys()
+            to_keys.sort()
+            for tk in to_keys {
+                if inner.get_view_str(tk) is .Some(w) {
+                    let eo: Map<str, JsonValue> = Map.new()
+                    eo.insert("from", JsonValue.Str(fk.clone()))
+                    eo.insert("to", JsonValue.Str(tk.clone()))
+                    eo.insert("weight", JsonValue.Float(std.f64.round(w * 10000.0) / 10000.0))
+                    edges_arr.push(JsonValue.Object(move eo))
+                }
+            }
+        }
+    }
+    root.insert("edges", JsonValue.Array(move edges_arr))
+
+    let health_obj: Map<str, JsonValue> = Map.new()
+    let h_keys: Vec<str> = g.health.keys()
+    h_keys.sort()
+    for hk in h_keys {
+        if g.health.get_view_str(hk) is .Some(st) {
+            let ho: Map<str, JsonValue> = Map.new()
+            ho.insert("alpha", JsonValue.Float(st.alpha))
+            ho.insert("beta", JsonValue.Float(st.beta))
+            ho.insert("consecutive_failures", JsonValue.Int(st.consecutive_failures.to_i64()))
+            health_obj.insert(hk.clone(), JsonValue.Object(move ho))
+        }
+    }
+    root.insert("health", JsonValue.Object(move health_obj))
+    JsonValue.Object(move root)
+}
+
+pub fn ToolTransitionGraph.from_json_value(val: JsonValue) -> ToolTransitionGraph fails { LatticeError } {
+    let .Some(root) = val.as_object_view() else {
+        fail LatticeError.InvalidConfig { message: "expected JSON object for ToolTransitionGraph" }
+    }
+    let g = ToolTransitionGraph.new()
+    if root.get_view_str("edges") is .Some(ev) && ev.as_array_view() is .Some(arr) {
+        for item in arr {
+            if item.as_object_view() is .Some(eo) {
+                let f_opt: Option<str> = if eo.get_view_str("from") is .Some(x) { x.as_str() } else { .None }
+                let t_opt: Option<str> = if eo.get_view_str("to") is .Some(x) { x.as_str() } else { .None }
+                let w_opt: Option<f64> = if eo.get_view_str("weight") is .Some(x) { x.as_f64() } else { .None }
+                if f_opt is .Some(f) && t_opt is .Some(t) && w_opt is .Some(w) {
+                    g.add_prior_edge(f, t, w)
+                }
+            }
+        }
+    }
+    if root.get_view_str("health") is .Some(hv) && hv.as_object_view() is .Some(hmap) {
+        let keys: [str] = hmap.keys_view()
+        for i in 0u64..keys.len() {
+            let id = keys[i]
+            if hmap.get_view_str(id) is .Some(hval) && hval.as_object_view() is .Some(ho) {
+                let alpha: f64 = if ho.get_view_str("alpha") is .Some(x) { x.as_f64() ?? 3.0 } else { 3.0 }
+                let beta: f64 = if ho.get_view_str("beta") is .Some(x) { x.as_f64() ?? 0.5 } else { 0.5 }
+                let cf_i: i64 = if ho.get_view_str("consecutive_failures") is .Some(x) { x.as_i64() ?? 0 } else { 0 }
+                let cf: u32 = if cf_i > 0 { cf_i.to_u32() } else { 0u32 }
+                g.health.insert(id.clone(), ToolHealthStats { alpha, beta, consecutive_failures: cf })
+            }
+        }
+    }
+    g
+}
+
+test "circuit breaker opens on repeated failures and markov learns transitions" {
+    let g = ToolTransitionGraph.new()
+    let initial = g.health_score("flaky.api")
+    for _ in 0u64..5u64 {
+        g.record_outcome(.Some("fs.read"), "flaky.api", false)
+    }
+    assert g.is_circuit_open("flaky.api")
+    assert g.health_score("flaky.api") < initial * 0.2
+
+    for _ in 0u64..4u64 {
+        g.record_outcome(.Some("fs.edit"), "shell.run_tests", true)
+    }
+    g.record_outcome(.Some("fs.edit"), "slack.post", true)
+    assert g.transition_prior(.Some("fs.edit"), "shell.run_tests") > g.transition_prior(.Some("fs.edit"), "slack.post")
+
+    let restored = ToolTransitionGraph.from_json_value(g.to_json_value())?
+    assert restored.is_circuit_open("flaky.api")
+    assert restored.transition_prior(.Some("fs.edit"), "shell.run_tests") > 0.5
+}

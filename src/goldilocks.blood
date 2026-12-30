@@ -1,0 +1,889 @@
+namespace bloodytools
+
+// Layer 3b: Clause-Aware, Jevons-Invariant Goldilocks Submodular Working-Set Optimizer
+// + Dynamic Ready-Frontier Prerequisite Gating `F*(S*, W)`.
+
+@derive(Copy)
+pub struct GoldilocksConfig {
+    pub beta_coverage: f64
+    pub gamma_confusion: f64
+    pub delta_entropy: f64
+    pub lambda_cardinality: f64
+    pub lambda_prereq: f64
+    pub eta_token_tax: f64
+    pub mu_hysteresis: f64
+    pub confusion_threshold: f64
+    pub stop_threshold: f64
+    pub cost_exponent: f64
+    pub entropy_temperature: f64
+    pub min_relevance_floor: f64
+    pub relative_utility_cliff: f64
+    pub prereq_chain_min_utility: f64
+    pub candidate_funnel_size: u64
+}
+
+pub fn GoldilocksConfig.default_config() -> GoldilocksConfig {
+    GoldilocksConfig {
+        beta_coverage: 2.30,
+        gamma_confusion: 0.95,
+        delta_entropy: 0.24,
+        lambda_cardinality: 0.34,
+        lambda_prereq: 0.05,
+        eta_token_tax: 0.14,
+        mu_hysteresis: 0.03,
+        confusion_threshold: 0.38,
+        stop_threshold: 0.08,
+        cost_exponent: 0.18,
+        entropy_temperature: 0.24,
+        min_relevance_floor: 0.14,
+        relative_utility_cliff: 0.30,
+        prereq_chain_min_utility: 0.38,
+        candidate_funnel_size: 28,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ToolRole {
+    Primary
+    Prerequisite
+}
+
+@derive(Copy, Eq, Show)
+pub enum StopReason {
+    MarginalGainThreshold
+    TokenBudget
+    CardinalityCap
+    CandidatesExhausted
+}
+
+pub struct SelectedTool {
+    pub tool_id: str
+    pub role: ToolRole
+    pub base_utility: f64
+    pub marginal_gain: f64
+    pub estimated_tokens: u64
+    pub feasibility: Feasibility
+}
+
+pub struct SelectionMetrics {
+    pub total_selected: u64
+    pub primary_count: u64
+    pub prerequisite_count: u64
+    pub blocked_by_logic: u64
+    pub total_compact_tokens: u64
+    pub total_verbose_tokens: u64
+    pub intent_coverage: f64
+    pub sibling_confusion: f64
+    pub shannon_entropy_nats: f64
+    pub signal_to_noise_ratio: f64
+    pub objective_value: f64
+    pub stop_reason: StopReason
+}
+
+/// Dynamic state-gated projection `F*(S*, W)` of a working set onto `WorldState`.
+@derive(Eq)
+pub struct ReadyFrontier {
+    pub ready_tool_ids: Vec<str>
+    pub locked_goal_ids: Vec<str>
+    pub completed_prereq_ids: Vec<str>
+}
+
+pub struct WorkingSetPlan {
+    pub selected: Vec<SelectedTool>
+    pub execution_chains: Vec<Vec<str>>
+    pub metrics: SelectionMetrics
+}
+
+pub fn WorkingSetPlan.tool_ids(plan: WorkingSetPlan) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(plan.selected.len())
+    for s in plan.selected { out.push(s.tool_id.clone()) }
+    out
+}
+
+/// Computes the executable Ready Frontier `F*(S*, W)` for the current `WorldState`.
+pub fn WorkingSetPlan.ready_frontier(
+    plan: WorkingSetPlan,
+    descriptors: Map<str, ToolDescriptor>,
+    world: WorldState,
+) -> ReadyFrontier {
+    let ready_tool_ids: Vec<str> = []
+    let locked_goal_ids: Vec<str> = []
+    let completed_prereq_ids: Vec<str> = []
+    let fallback_ready: Vec<str> = []
+
+    for sel in plan.selected {
+        let .Some(desc) = descriptors.get_view_str(sel.tool_id) else {
+            ready_tool_ids.push(sel.tool_id.clone())
+            continue
+        }
+        let is_ready = true
+        for p in desc.preconditions {
+            if !world.has(p) {
+                is_ready = false
+                break
+            }
+        }
+        if !is_ready {
+            locked_goal_ids.push(sel.tool_id.clone())
+            continue
+        }
+
+        fallback_ready.push(sel.tool_id.clone())
+        let all_effs_present = !desc.add_effects.is_empty()
+        if all_effs_present {
+            for eff in desc.add_effects {
+                if !world.has(eff) {
+                    all_effs_present = false
+                    break
+                }
+            }
+        }
+        let is_satisfied_prereq = (sel.role == ToolRole.Prerequisite) && all_effs_present
+        if is_satisfied_prereq {
+            completed_prereq_ids.push(sel.tool_id.clone())
+        } else {
+            ready_tool_ids.push(sel.tool_id.clone())
+        }
+    }
+
+    if ready_tool_ids.is_empty() && !fallback_ready.is_empty() {
+        ready_tool_ids = move fallback_ready
+        completed_prereq_ids.clear()
+    }
+
+    ReadyFrontier {
+        ready_tool_ids: move ready_tool_ids,
+        locked_goal_ids: move locked_goal_ids,
+        completed_prereq_ids: move completed_prereq_ids,
+    }
+}
+
+@derive(Copy)
+pub struct GoldilocksOptimizer {
+    pub config: GoldilocksConfig
+    pub logic: LogicEngine
+}
+
+pub fn GoldilocksOptimizer.default_optimizer() -> GoldilocksOptimizer {
+    GoldilocksOptimizer {
+        config: GoldilocksConfig.default_config(),
+        logic: LogicEngine.default_engine(),
+    }
+}
+
+pub fn GoldilocksOptimizer.new(config: GoldilocksConfig, logic: LogicEngine) -> GoldilocksOptimizer {
+    GoldilocksOptimizer { config, logic }
+}
+
+priv struct BundleCandidate {
+    primary_id: str
+    bundle: Vec<str>
+    delta_f: f64
+    greedy_score: f64
+    delta_clause_sum: f64
+    delta_aspect_w: f64
+    delta_confusion: f64
+    bundle_tokens: u64
+}
+
+/// Computes Shannon decision entropy (in nats) over softmax utilities of selected tools.
+pub fn shannon_decision_entropy(
+    tool_ids: [str],
+    utilities: Map<str, f64>,
+    temperature: f64,
+) -> f64 {
+    if tool_ids.len() <= 1 { return 0.0 }
+    let t: f64 = std.f64.max(temperature, 1e-4)
+    let max_u: f64 = std.f64.NEG_INFINITY
+    for i in 0u64..tool_ids.len() {
+        let u = utilities.get_cloned_str(tool_ids[i]) ?? 0.0
+        if u > max_u { max_u = u }
+    }
+    if !std.f64.is_finite(max_u) { max_u = 0.0 }
+
+    let exps: Vec<f64> = Vec.with_capacity(tool_ids.len())
+    let sum_exp: f64 = 0.0
+    for i in 0u64..tool_ids.len() {
+        let u = utilities.get_cloned_str(tool_ids[i]) ?? 0.0
+        let e = std.f64.exp((u - max_u) / t)
+        exps.push(e)
+        sum_exp += e
+    }
+    if sum_exp <= 1e-12 { return 0.0 }
+
+    let h: f64 = 0.0
+    for e in exps {
+        let p = e / sum_exp
+        if p > 1e-12 {
+            h -= p * std.f64.ln(p)
+        }
+    }
+    std.f64.max(h, 0.0)
+}
+
+/// Selects the mathematically optimal working set `S*` for `(query, world, budget)`
+/// with optional `OnlineToolAligner` and custom `token_cost_fn`.
+pub fn GoldilocksOptimizer.select_with_aligner(
+    opt: GoldilocksOptimizer,
+    query: str,
+    tools: [ToolDescriptor],
+    index: HybridToolIndex,
+    embedder: EmbedderKind,
+    graph: ToolTransitionGraph,
+    world: WorldState,
+    budget: ContextBudget,
+    prev_tool: Option<str>,
+    prev_working_set: Set<str>,
+    aligner: Option<OnlineToolAligner>,
+    use_verbose_tokens: bool,
+) -> WorkingSetPlan {
+    let by_id: Map<str, u64> = Map.with_capacity(tools.len())
+    for i in 0u64..tools.len() {
+        by_id.insert(tools[i].id.clone(), i)
+    }
+
+    let clauses = extract_intent_clauses(query)
+
+    // Step 1: Fast Top-M candidate funnel combining global query + per-clause leaders.
+    let top_scored = index.score_top_candidates(query, embedder, opt.config.candidate_funnel_size)
+    let rel_map: Map<str, f64> = Map.new()
+    let funnel_ids: Vec<str> = Vec.with_capacity(opt.config.candidate_funnel_size + 12)
+    let funnel_set: Set<str> = Set.new()
+
+    for item in top_scored {
+        if by_id.contains_str(item.tool_id) {
+            rel_map.insert(item.tool_id.clone(), item.final_score)
+            if funnel_set.insert(item.tool_id.clone()) {
+                funnel_ids.push(item.tool_id.clone())
+            }
+        }
+    }
+
+    if clauses.len() > 1 {
+        for clause in clauses {
+            let c_top = index.score_top_candidates(clause, embedder, 4)
+            for item in c_top {
+                if by_id.contains_str(item.tool_id) {
+                    let prev_r = rel_map.get_cloned_str(item.tool_id) ?? 0.0
+                    let boosted = std.f64.max(prev_r, item.final_score * 0.78)
+                    rel_map.insert(item.tool_id.clone(), boosted)
+                    if funnel_set.insert(item.tool_id.clone()) {
+                        funnel_ids.push(item.tool_id.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    if prev_tool is .Some(prev) {
+        let succs = graph.top_successors(prev, 4)
+        for pair in succs {
+            if pair.1 >= 0.25 && by_id.contains_str(pair.0) && funnel_set.insert(pair.0.clone()) {
+                if !rel_map.contains_str(pair.0) {
+                    rel_map.insert(pair.0.clone(), 0.0)
+                }
+                funnel_ids.push(pair.0.clone())
+            }
+        }
+    }
+
+    // Step 1b: Online Metric-Learning & OOV-IDF Alias Alignment.
+    let has_aligner = match aligner {
+        .Some(al) => !al.is_empty(),
+        .None => false,
+    }
+    if has_aligner && aligner is .Some(al) {
+        let q_terms = tokenize_query_terms(query)
+        let q_vec = embed_text(embedder, std.text.join(q_terms, " "))
+        let aligned = al.top_aligned_candidates(q_terms.view_of(), q_vec.view_of(), 6)
+        for pair in aligned {
+            if by_id.contains_str(pair.0) && funnel_set.insert(pair.0.clone()) {
+                if !rel_map.contains_str(pair.0) {
+                    rel_map.insert(pair.0.clone(), 0.0)
+                }
+                funnel_ids.push(pair.0.clone())
+            }
+        }
+        for id in funnel_ids {
+            let boost = al.alignment_boost_with_oov(
+                q_terms.view_of(),
+                q_vec.view_of(),
+                id,
+                { t => index.doc_freq(t) == 0 },
+            )
+            if std.f64.abs(boost) > 1e-6 {
+                let cur = rel_map.get_cloned_str(id) ?? 0.0
+                rel_map.insert(id.clone(), std.f64.clamp(cur + boost, 0.0, 1.0))
+            }
+        }
+    }
+
+    // Step 2: Lazy Horn-clause feasibility evaluation strictly over the Top-M funnel.
+    let feasibility_map = opt.logic.evaluate_targets(tools, funnel_ids.view_of(), world)
+    let blocked_by_logic: u64 = 0
+    let fvals: [Feasibility] = feasibility_map.values_view()
+    for i in 0u64..fvals.len() {
+        if !fvals[i].is_feasible() { blocked_by_logic += 1 }
+    }
+
+    let token_costs: Map<str, u64> = Map.new()
+    let verbose_costs: Map<str, u64> = Map.new()
+    let base_utility: Map<str, f64> = Map.new()
+    let max_utility: f64 = 0.0
+
+    for id in funnel_ids {
+        let feas = feasibility_map.get_cloned_str(id) ?? Feasibility.Ready
+        if !feas.is_feasible() { continue }
+
+        record_tool_costs(id, tools, by_id, index, use_verbose_tokens, mut token_costs, mut verbose_costs)
+        let prereqs = feas.prerequisites()
+        for pre in prereqs {
+            record_tool_costs(pre, tools, by_id, index, use_verbose_tokens, mut token_costs, mut verbose_costs)
+        }
+
+        let rel = rel_map.get_cloned_str(id) ?? 0.0
+        let trans = graph.transition_prior(prev_tool, id)
+        let health = graph.health_score(id)
+        let depth_factor = std.f64.pow(0.96, feas.depth().to_f64())
+        let hyst: f64 = if prev_working_set.contains(id) && rel >= opt.config.min_relevance_floor {
+            opt.config.mu_hysteresis
+        } else {
+            0.0
+        }
+
+        // Loaded-Skill Idempotence: dampen already-loaded `skill.*` tools by 0.15x
+        let skill_loaded_factor: f64 = if by_id.get_cloned_str(id) is .Some(slot) {
+            let desc = tools[slot]
+            if desc.r#namespace == "skill" && all_effects_loaded(desc, world) { 0.15 } else { 1.0 }
+        } else {
+            1.0
+        }
+
+        let u = health * depth_factor * skill_loaded_factor * (0.86 * rel + 0.14 * trans + hyst)
+        if u > max_utility { max_utility = u }
+        base_utility.insert(id.clone(), u)
+    }
+
+    // Playbook Prerequisite Dominance & Loaded Skills set
+    let loaded_skills: Set<str> = Set.new()
+    let subsumed_skill_prereqs: Set<str> = Set.new()
+    for i in 0u64..tools.len() {
+        let desc = tools[i]
+        if desc.r#namespace == "skill" && all_effects_loaded(desc, world) {
+            let _ = loaded_skills.insert(desc.id.clone())
+        }
+    }
+
+    let u_keys: Vec<str> = base_utility.keys()
+    for goal_id in u_keys {
+        let u = base_utility.get_cloned_str(goal_id) ?? 0.0
+        let is_non_skill = if by_id.get_cloned_str(goal_id) is .Some(slot) {
+            tools[slot].r#namespace != "skill"
+        } else {
+            false
+        }
+        if u >= 0.45 * max_utility && is_non_skill {
+            if feasibility_map.get_view_str(goal_id) is .Some(feas) {
+                let pres = feas.prerequisites()
+                if !pres.is_empty() && pres.len() < budget.max_tools {
+                    for pre in pres {
+                        if by_id.get_cloned_str(pre) is .Some(pslot) && tools[pslot].r#namespace == "skill" {
+                            let _ = subsumed_skill_prereqs.insert(pre.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let sub_items: [str] = subsumed_skill_prereqs.items_view()
+    for i in 0u64..sub_items.len() {
+        let _ = base_utility.remove(sub_items[i])
+    }
+
+    let candidates: Vec<str> = []
+    let rem_keys: Vec<str> = base_utility.keys()
+    rem_keys.sort()
+    for id in rem_keys {
+        let u = base_utility.get_cloned_str(id) ?? 0.0
+        let rel = rel_map.get_cloned_str(id) ?? 0.0
+        let trans = graph.transition_prior(prev_tool, id)
+        if u > 0.0 && (rel >= opt.config.min_relevance_floor || trans >= 0.25) {
+            candidates.push(id.clone())
+        }
+    }
+
+    if candidates.len() < budget.min_tools {
+        let all_feas: Vec<(str, f64)> = []
+        for id in rem_keys {
+            all_feas.push((id.clone(), base_utility.get_cloned_str(id) ?? 0.0))
+        }
+        all_feas.sort_by { a, b =>
+            if a.1 > b.1 { Ordering.Less }
+            else if a.1 < b.1 { Ordering.Greater }
+            else { a.0.cmp(b.0) }
+        }
+        let take_n = std.num.min(all_feas.len(), budget.min_tools * 2)
+        for i in 0u64..take_n {
+            if !candidates.contains(all_feas[i].0) {
+                candidates.push(all_feas[i].0.clone())
+            }
+        }
+    }
+
+    // Active pool & feasible pool
+    let active_pool: Vec<str> = token_costs.keys()
+    active_pool.sort()
+    let feasible_pool: Vec<str> = []
+    for id in active_pool {
+        let is_f = if feasibility_map.get_view_str(id) is .Some(f) { f.is_feasible() } else { true }
+        if is_f { feasible_pool.push(id.clone()) }
+    }
+
+    // Clause-level Facility Location score matrix
+    let clause_maps: Vec<Map<str, f64>> = Vec.with_capacity(clauses.len())
+    for c in clauses {
+        let cmap = index.score_clause_subset(c, feasible_pool.view_of(), embedder)
+        if has_aligner && aligner is .Some(al) {
+            let c_terms = tokenize_query_terms(c)
+            let c_vec = embed_text(embedder, std.text.join(c_terms, " "))
+            for id in feasible_pool {
+                let boost = al.alignment_boost_with_oov(
+                    c_terms.view_of(),
+                    c_vec.view_of(),
+                    id,
+                    { t => index.doc_freq(t) == 0 },
+                )
+                if std.f64.abs(boost) > 1e-6 {
+                    let cur = cmap.get_cloned_str(id) ?? 0.0
+                    cmap.insert(id.clone(), std.f64.clamp(cur + boost, 0.0, 1.0))
+                }
+            }
+        }
+        let ls_items: [str] = loaded_skills.items_view()
+        for i in 0u64..ls_items.len() {
+            let lid = ls_items[i]
+            if cmap.get_cloned_str(lid) is .Some(sc) {
+                cmap.insert(lid.clone(), sc * 0.15)
+            }
+        }
+        clause_maps.push(move cmap)
+    }
+
+    let aspects = index.extract_query_aspects(query)
+    let total_aspect_weight: f64 = 0.0
+    for a in aspects { total_aspect_weight += a.weight }
+    if total_aspect_weight < 1e-9 { total_aspect_weight = 1e-9 }
+
+    let aspect_cov_cache: Map<str, Vec<f64>> = Map.new()
+    for id in active_pool {
+        let vec: Vec<f64> = Vec.with_capacity(aspects.len())
+        for asp in aspects {
+            let base_cov = index.aspect_coverage(id, asp.term)
+            let cov = if has_aligner && aligner is .Some(al) {
+                std.f64.max(base_cov, al.aspect_alias_coverage(asp.term, id))
+            } else {
+                base_cov
+            }
+            vec.push(cov)
+        }
+        aspect_cov_cache.insert(id.clone(), move vec)
+    }
+
+    // Pairwise sibling confusion excess cache keyed by `"a\0b"`
+    let sim_cache: Map<str, f64> = Map.new()
+    for i in 0u64..active_pool.len() {
+        let j: u64 = i + 1
+        while j < active_pool.len() {
+            let sim = index.tool_similarity(active_pool[i], active_pool[j])
+            if sim > opt.config.confusion_threshold {
+                let excess = sim - opt.config.confusion_threshold
+                sim_cache.insert("${active_pool[i]}|${active_pool[j]}", excess)
+                sim_cache.insert("${active_pool[j]}|${active_pool[i]}", excess)
+            }
+            j += 1
+        }
+    }
+
+    // Step 3: Incremental Cost-Normalized Submodular Greedy
+    let selected_ids: Vec<str> = []
+    let selected_set: Set<str> = Set.new()
+    let roles: Map<str, ToolRole> = Map.new()
+    let marginal_gains: Map<str, f64> = Map.new()
+    let execution_chains: Vec<Vec<str>> = []
+
+    let n_clauses: f64 = if clause_maps.len() > 0 { clause_maps.len().to_f64() } else { 1.0 }
+    let best_clause_cov: Vec<f64> = Vec.filled(clause_maps.len(), 0.0)
+    let best_aspect_cov: Vec<f64> = Vec.filled(aspects.len(), 0.0)
+    let current_clause_sum: f64 = 0.0
+    let current_aspect_weighted: f64 = 0.0
+    let current_primary_utility: f64 = 0.0
+    let current_primary_count: u64 = 0
+    let current_prereq_count: u64 = 0
+    let current_confusion: f64 = 0.0
+    let used_tokens: u64 = 0
+    let current_obj: f64 = 0.0
+    let stop_reason = StopReason.CandidatesExhausted
+
+    while true {
+        if selected_ids.len() >= budget.max_tools {
+            stop_reason = StopReason.CardinalityCap
+            break
+        }
+
+        let best_bundle: Option<BundleCandidate> = .None
+        let saw_budget_blocked = false
+
+        for cand_id in candidates {
+            if selected_set.contains(cand_id) { continue }
+            let .Some(feas) = feasibility_map.get_view_str(cand_id) else { continue }
+            let primary_u = base_utility.get_cloned_str(cand_id) ?? 0.0
+
+            let prereqs_to_add: Vec<str> = []
+            for pre in feas.prerequisites() {
+                if !selected_set.contains(pre) && !prereqs_to_add.contains(pre) {
+                    prereqs_to_add.push(pre.clone())
+                }
+            }
+
+            // Idle-Turn Skill Precision Guard
+            let is_skill_cand = if by_id.get_cloned_str(cand_id) is .Some(slot) {
+                tools[slot].r#namespace == "skill"
+            } else {
+                false
+            }
+            if !selected_ids.is_empty() && is_skill_cand && (rel_map.get_cloned_str(cand_id) ?? 0.0) < 0.52 {
+                continue
+            }
+
+            // Multi-hop prerequisite gate
+            let min_chain_u = std.f64.max(opt.config.prereq_chain_min_utility, 0.45 * max_utility)
+            if !prereqs_to_add.is_empty() && !selected_ids.is_empty() && primary_u < min_chain_u {
+                continue
+            }
+
+            let bundle: Vec<str> = move prereqs_to_add
+            bundle.push(cand_id.clone())
+
+            let bundle_tokens: u64 = 0
+            for b_id in bundle {
+                bundle_tokens += token_costs.get_cloned_str(b_id) ?? 40
+            }
+
+            if selected_ids.len() + bundle.len() > budget.max_tools { continue }
+            if used_tokens + bundle_tokens > budget.max_tool_tokens {
+                saw_budget_blocked = true
+                continue
+            }
+
+            // 1. Clause-Level Facility-Location gain
+            let delta_clause_sum: f64 = 0.0
+            for c_idx in 0u64..clause_maps.len() {
+                let prev_c = best_clause_cov[c_idx]
+                let new_c = prev_c
+                for b_id in bundle {
+                    if clause_maps[c_idx].get_cloned_str(b_id) is .Some(sc) && sc > new_c {
+                        new_c = sc
+                    }
+                }
+                if new_c > prev_c { delta_clause_sum += new_c - prev_c }
+            }
+            let delta_clause_cov = delta_clause_sum / n_clauses
+
+            // 2. Word-Aspect Facility-Location gain
+            let delta_aspect_w: f64 = 0.0
+            for a_idx in 0u64..aspects.len() {
+                let prev_a = best_aspect_cov[a_idx]
+                let new_a = prev_a
+                for b_id in bundle {
+                    if aspect_cov_cache.get_view_str(b_id) is .Some(cv) && cv[a_idx] > new_a {
+                        new_a = cv[a_idx]
+                    }
+                }
+                if new_a > prev_a {
+                    delta_aspect_w += aspects[a_idx].weight * (new_a - prev_a)
+                }
+            }
+
+            // Single-clause saturation guard
+            if clause_maps.len() == 1
+                && selected_ids.len() >= budget.min_tools
+                && best_clause_cov[0] >= 0.72
+                && delta_clause_cov < 0.12
+            {
+                continue
+            }
+
+            // Relative Utility Cliff Gate
+            if selected_ids.len() >= budget.min_tools
+                && primary_u < max_utility * opt.config.relative_utility_cliff
+                && delta_clause_cov < 0.08
+            {
+                continue
+            }
+
+            // Pairwise sibling confusion delta
+            let delta_confusion: f64 = 0.0
+            for b_id in bundle {
+                for s_id in selected_ids {
+                    if sim_cache.get_cloned_str("${b_id}|${s_id}") is .Some(exc) {
+                        delta_confusion += exc
+                    }
+                }
+            }
+            for bi in 0u64..bundle.len() {
+                let bj: u64 = bi + 1
+                while bj < bundle.len() {
+                    if sim_cache.get_cloned_str("${bundle[bi]}|${bundle[bj]}") is .Some(exc) {
+                        delta_confusion += exc
+                    }
+                    bj += 1
+                }
+            }
+
+            // Shannon decision entropy on trial set
+            let trial_ids: Vec<str> = selected_ids.clone()
+            for b_id in bundle { trial_ids.push(b_id.clone()) }
+            let trial_entropy = shannon_decision_entropy(
+                trial_ids.view_of(),
+                base_utility,
+                opt.config.entropy_temperature,
+            )
+            let excess_entropy = std.f64.max(trial_entropy - 1.25, 0.0)
+
+            let new_clause_cov = (current_clause_sum + delta_clause_sum) / n_clauses
+            let new_aspect_cov = (current_aspect_weighted + delta_aspect_w) / total_aspect_weight
+            let new_blended_cov = 0.78 * new_clause_cov + 0.22 * new_aspect_cov
+
+            let new_primary_utility = current_primary_utility + primary_u
+            let new_confusion = current_confusion + delta_confusion
+            let new_primary_count = current_primary_count + 1
+            let new_prereq_count = current_prereq_count + (bundle.len() - 1)
+            let new_tokens = used_tokens + bundle_tokens
+            let max_tok_f: f64 = if budget.max_tool_tokens > 0 { budget.max_tool_tokens.to_f64() } else { 1.0 }
+            let token_ratio = new_tokens.to_f64() / max_tok_f
+
+            let trial_obj = new_primary_utility
+                + opt.config.beta_coverage * new_blended_cov
+                - opt.config.gamma_confusion * new_confusion
+                - opt.config.delta_entropy * excess_entropy
+                - opt.config.lambda_cardinality * new_primary_count.to_f64()
+                - opt.config.lambda_prereq * new_prereq_count.to_f64()
+                - opt.config.eta_token_tax * token_ratio
+
+            let delta_f = trial_obj - current_obj
+            let greedy_score: f64 = if selected_ids.is_empty() {
+                delta_f
+            } else {
+                let norm_cost = std.f64.max(bundle_tokens.to_f64() / 50.0, 0.5)
+                delta_f / std.f64.pow(norm_cost, opt.config.cost_exponent)
+            }
+
+            let is_better = match best_bundle {
+                .None => true,
+                .Some(best) => greedy_score > best.greedy_score,
+            }
+            if is_better {
+                best_bundle = .Some(BundleCandidate {
+                    primary_id: cand_id.clone(),
+                    bundle: move bundle,
+                    delta_f,
+                    greedy_score,
+                    delta_clause_sum,
+                    delta_aspect_w,
+                    delta_confusion,
+                    bundle_tokens,
+                })
+            }
+        }
+
+        let .Some(chosen) = best_bundle else {
+            stop_reason = if saw_budget_blocked {
+                StopReason.TokenBudget
+            } else {
+                StopReason.CandidatesExhausted
+            }
+            break
+        }
+
+        if selected_ids.len() >= budget.min_tools && chosen.delta_f <= opt.config.stop_threshold {
+            stop_reason = StopReason.MarginalGainThreshold
+            break
+        }
+
+        // Commit winning bundle
+        let bundle_len = chosen.bundle.len()
+        if bundle_len > 1 {
+            execution_chains.push(chosen.bundle.clone())
+        }
+        for b_id in chosen.bundle {
+            if selected_set.insert(b_id.clone()) {
+                selected_ids.push(b_id.clone())
+                let role = if b_id == chosen.primary_id { ToolRole.Primary } else { ToolRole.Prerequisite }
+                roles.insert(b_id.clone(), role)
+                marginal_gains.insert(b_id.clone(), chosen.delta_f / bundle_len.to_f64())
+            }
+        }
+        for c_idx in 0u64..clause_maps.len() {
+            for b_id in chosen.bundle {
+                if clause_maps[c_idx].get_cloned_str(b_id) is .Some(sc) && sc > best_clause_cov[c_idx] {
+                    best_clause_cov[c_idx] = sc
+                }
+            }
+        }
+        for a_idx in 0u64..aspects.len() {
+            for b_id in chosen.bundle {
+                if aspect_cov_cache.get_view_str(b_id) is .Some(cv) && cv[a_idx] > best_aspect_cov[a_idx] {
+                    best_aspect_cov[a_idx] = cv[a_idx]
+                }
+            }
+        }
+
+        current_clause_sum += chosen.delta_clause_sum
+        current_aspect_weighted += chosen.delta_aspect_w
+        current_primary_utility += base_utility.get_cloned_str(chosen.primary_id) ?? 0.0
+        current_primary_count += 1
+        current_prereq_count += bundle_len - 1
+        current_confusion += chosen.delta_confusion
+        used_tokens += chosen.bundle_tokens
+        current_obj += chosen.delta_f
+    }
+
+    // Build SelectedTool list & final metrics
+    let selected: Vec<SelectedTool> = Vec.with_capacity(selected_ids.len())
+    let total_verbose_tokens: u64 = 0
+    for id in selected_ids {
+        let role = roles.get_cloned_str(id) ?? ToolRole.Primary
+        let u = base_utility.get_cloned_str(id) ?? 0.0
+        let mg = marginal_gains.get_cloned_str(id) ?? 0.0
+        let est = token_costs.get_cloned_str(id) ?? 40
+        total_verbose_tokens += verbose_costs.get_cloned_str(id) ?? est
+        let feas = feasibility_map.get_cloned_str(id) ?? Feasibility.Ready
+        selected.push(SelectedTool {
+            tool_id: id.clone(),
+            role,
+            base_utility: u,
+            marginal_gain: mg,
+            estimated_tokens: est,
+            feasibility: move feas,
+        })
+    }
+
+    let final_entropy = shannon_decision_entropy(
+        selected_ids.view_of(),
+        base_utility,
+        opt.config.entropy_temperature,
+    )
+    let final_cov = 0.78 * (current_clause_sum / n_clauses) + 0.22 * (current_aspect_weighted / total_aspect_weight)
+    let snr: f64 = if selected.is_empty() {
+        0.0
+    } else {
+        current_primary_utility / (current_confusion + 0.1)
+    }
+
+    WorkingSetPlan {
+        selected: move selected,
+        execution_chains: move execution_chains,
+        metrics: SelectionMetrics {
+            total_selected: selected_ids.len(),
+            primary_count: current_primary_count,
+            prerequisite_count: current_prereq_count,
+            blocked_by_logic,
+            total_compact_tokens: used_tokens,
+            total_verbose_tokens,
+            intent_coverage: final_cov,
+            sibling_confusion: current_confusion,
+            shannon_entropy_nats: final_entropy,
+            signal_to_noise_ratio: snr,
+            objective_value: current_obj,
+            stop_reason,
+        },
+    }
+}
+
+priv fn all_effects_loaded(desc: ToolDescriptor, world: WorldState) -> bool {
+    if desc.add_effects.is_empty() { return false }
+    for eff in desc.add_effects {
+        if !world.has(eff) { return false }
+    }
+    true
+}
+
+priv fn record_tool_costs(
+    id: str,
+    tools: [ToolDescriptor],
+    by_id: Map<str, u64>,
+    index: HybridToolIndex,
+    use_verbose: bool,
+    mut token_costs: Map<str, u64>,
+    mut verbose_costs: Map<str, u64>,
+) {
+    if token_costs.contains_str(id) { return }
+    let .Some(slot) = by_id.get_cloned_str(id) else { return }
+    let desc = tools[slot]
+    let vtok = index.verbose_tokens(id) ?? desc.verbose_json_tokens()
+    let ctok = index.compact_tokens(id) ?? vtok
+    let chosen: u64 = if use_verbose { vtok } else { ctok }
+    token_costs.insert(id.clone(), if chosen > 0 { chosen } else { 1 })
+    verbose_costs.insert(id.clone(), vtok)
+}
+
+test "goldilocks selects 1 tool for simple query and chains prerequisites automatically" {
+    let t_weather = ToolDescriptor.new(
+        "weather", "get_forecast", "1.0.0",
+        "Fetch current weather temperature and forecast for a city",
+        [ParamSpec.required_param("city", ParamType.Str, "City name")],
+        "WeatherReport", ToolAnnotations.external_read(), ToolSource.Native,
+    ).with_preconditions(["env:network"])
+
+    let t_get_order = ToolDescriptor.new(
+        "orders", "get_order", "1.0.0",
+        "Look up customer order details and payment state",
+        [ParamSpec.required_param("order_id", ParamType.Str, "Order ID")],
+        "Order", ToolAnnotations.external_read(), ToolSource.Native,
+    ).with_preconditions(["env:network"]).with_effects(["order:loaded"], [])
+
+    let t_refund = ToolDescriptor.new(
+        "orders", "refund_order", "1.0.0",
+        "Issue monetary refund for a customer order",
+        [
+            ParamSpec.required_param("order_id", ParamType.Str, "Order ID"),
+            ParamSpec.required_param("amount_cents", ParamType.Int { min: .Some(1), max: .Some(50000) }, "Amount"),
+        ],
+        "RefundReceipt", ToolAnnotations.external_write(), ToolSource.Native,
+    ).with_preconditions(["env:network", "order:loaded"])
+
+    let tools: Vec<ToolDescriptor> = [move t_weather, move t_get_order, move t_refund]
+    let index = HybridToolIndex.build(tools.view_of(), EmbedderKind.SubwordHash, FieldWeights.default_weights())
+    let opt = GoldilocksOptimizer.default_optimizer()
+    let graph = ToolTransitionGraph.new()
+    let world = WorldState.new().with_predicates(["env:network"])
+
+    // Simple query -> selects exactly 1 tool
+    let simple = opt.select_with_aligner(
+        "Check weather forecast for Tokyo",
+        tools.view_of(), index, EmbedderKind.SubwordHash, graph, world,
+        ContextBudget.slm_4k(), .None, Set.new(), .None, false,
+    )
+    assert simple.tool_ids().len() == 1
+    assert simple.tool_ids()[0] == "weather.get_forecast"
+
+    // Refund query -> chains `orders.get_order` + `orders.refund_order`, ReadyFrontier hides refund until loaded!
+    let chain = opt.select_with_aligner(
+        "Refund customer order ORD-4821 for 2500 cents",
+        tools.view_of(), index, EmbedderKind.SubwordHash, graph, world,
+        ContextBudget.slm_4k(), .None, Set.new(), .None, false,
+    )
+    assert chain.tool_ids().contains("orders.get_order")
+    assert chain.tool_ids().contains("orders.refund_order")
+
+    let dmap: Map<str, ToolDescriptor> = Map.new()
+    for t in tools { dmap.insert(t.id.clone(), t.clone()) }
+    let rf1 = chain.ready_frontier(dmap, world)
+    assert rf1.ready_tool_ids == ["orders.get_order"]
+    assert rf1.locked_goal_ids == ["orders.refund_order"]
+
+    world.apply_effects(["order:loaded"], [])
+    let rf2 = chain.ready_frontier(dmap, world)
+    assert rf2.ready_tool_ids == ["orders.refund_order"]
+    assert rf2.locked_goal_ids.is_empty()
+}

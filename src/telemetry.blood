@@ -1,0 +1,206 @@
+namespace bloodytools
+
+// Layer 6b: Zero-Dependency OpenTelemetry OTLP/HTTP JSON Trace Collector & Exporter.
+// Produces standards-compliant OTLP/JSON (`resourceSpans[].scopeSpans[].spans[]`).
+
+pub const TELEMETRY_VERSION: str = "0.0.8"
+
+pub enum OtelAttrValue {
+    Str(str)
+    Int(i64)
+    Float(f64)
+    Bool(bool)
+}
+
+pub fn OtelAttrValue.to_otlp_any_value(v: OtelAttrValue) -> JsonValue {
+    let m: Map<str, JsonValue> = Map.new()
+    match v {
+        .Str(s) => m.insert("stringValue", JsonValue.Str(s.clone())),
+        .Int(n) => m.insert("intValue", JsonValue.Str("$n")),
+        .Float(x) => m.insert("doubleValue", JsonValue.Float(x)),
+        .Bool(b) => m.insert("boolValue", JsonValue.Bool(b)),
+    }
+    JsonValue.Object(move m)
+}
+
+@derive(Copy, Eq, Show)
+pub enum OtelStatusCode {
+    Unset
+    Ok
+    Error
+}
+
+pub fn OtelStatusCode.code_i64(c: OtelStatusCode) -> i64 {
+    match c {
+        .Unset => 0,
+        .Ok => 1,
+        .Error => 2,
+    }
+}
+
+pub struct OtelAttr {
+    pub key: str
+    pub value: OtelAttrValue
+}
+
+pub struct OtelSpan {
+    pub trace_id: str
+    pub span_id: str
+    pub parent_span_id: Option<str>
+    pub name: str
+    pub start_time_unix_nano: u64
+    pub end_time_unix_nano: u64
+    pub status: OtelStatusCode
+    pub status_message: Option<str>
+    pub attributes: Vec<OtelAttr>
+}
+
+pub fn OtelSpan.to_otlp_json(s: OtelSpan) -> JsonValue {
+    let m: Map<str, JsonValue> = Map.new()
+    m.insert("traceId", JsonValue.Str(s.trace_id.clone()))
+    m.insert("spanId", JsonValue.Str(s.span_id.clone()))
+    if s.parent_span_id is .Some(p) {
+        m.insert("parentSpanId", JsonValue.Str(p.clone()))
+    }
+    m.insert("name", JsonValue.Str(s.name.clone()))
+    m.insert("kind", JsonValue.Int(1))
+    m.insert("startTimeUnixNano", JsonValue.Str("${s.start_time_unix_nano}"))
+    m.insert("endTimeUnixNano", JsonValue.Str("${s.end_time_unix_nano}"))
+
+    let attrs: Vec<JsonValue> = Vec.with_capacity(s.attributes.len())
+    for a in s.attributes {
+        let kv: Map<str, JsonValue> = Map.new()
+        kv.insert("key", JsonValue.Str(a.key.clone()))
+        kv.insert("value", a.value.to_otlp_any_value())
+        attrs.push(JsonValue.Object(move kv))
+    }
+    m.insert("attributes", JsonValue.Array(move attrs))
+
+    let st: Map<str, JsonValue> = Map.new()
+    st.insert("code", JsonValue.Int(s.status.code_i64()))
+    if s.status_message is .Some(msg) {
+        st.insert("message", JsonValue.Str(msg.clone()))
+    }
+    m.insert("status", JsonValue.Object(move st))
+    JsonValue.Object(move m)
+}
+
+pub struct OtlpTraceCollector {
+    service_name: str
+    session_trace_id: str
+    span_seq: u64
+    spans: Vec<OtelSpan>
+    exported_count: u64
+    pub endpoint_url: Option<str>
+}
+
+pub fn OtlpTraceCollector.new(service_name: str) -> OtlpTraceCollector {
+    let now = std.perf.now_ns()
+    let digest = sha256_hex("tl-trace|${service_name}|${now}")
+    let tid: view str = digest[0..32]
+    OtlpTraceCollector {
+        service_name: service_name.clone(),
+        session_trace_id: tid.to_owned(),
+        span_seq: 0,
+        spans: [],
+        exported_count: 0,
+        endpoint_url: .None,
+    }
+}
+
+pub fn OtlpTraceCollector.with_endpoint(move c: OtlpTraceCollector, url: str) -> OtlpTraceCollector {
+    c.endpoint_url = .Some(url.clone())
+    c
+}
+
+pub fn OtlpTraceCollector.record_span(
+    mut c: OtlpTraceCollector,
+    name: str,
+    duration_ns: u64,
+    status: OtelStatusCode,
+    status_message: Option<str>,
+    move attributes: Vec<OtelAttr>,
+) {
+    c.span_seq += 1
+    let end_ns: u64 = 1_766_000_000_000_000_000u64 + std.perf.now_ns() + c.span_seq
+    let start_ns: u64 = if end_ns > duration_ns { end_ns - duration_ns } else { 0 }
+    let seed = sha256_hex("${c.session_trace_id}|${c.span_seq}|${name}")
+    let sid: view str = seed[0..16]
+
+    c.spans.push(OtelSpan {
+        trace_id: c.session_trace_id.clone(),
+        span_id: sid.to_owned(),
+        parent_span_id: .None,
+        name: name.clone(),
+        start_time_unix_nano: start_ns,
+        end_time_unix_nano: end_ns,
+        status,
+        status_message: status_message.clone(),
+        attributes,
+    })
+}
+
+pub fn OtlpTraceCollector.buffered_len(c: OtlpTraceCollector) -> u64 { c.spans.len() }
+pub fn OtlpTraceCollector.exported_count(c: OtlpTraceCollector) -> u64 { c.exported_count }
+
+pub fn OtlpTraceCollector.mark_flushed(mut c: OtlpTraceCollector, count: u64) {
+    c.exported_count += count
+    c.spans.clear()
+}
+
+pub fn OtlpTraceCollector.to_otlp_json(c: OtlpTraceCollector) -> JsonValue {
+    let res_attrs: Vec<JsonValue> = []
+    let kv1: Map<str, JsonValue> = Map.new()
+    kv1.insert("key", JsonValue.Str("service.name"))
+    kv1.insert("value", OtelAttrValue.Str(c.service_name.clone()).to_otlp_any_value())
+    res_attrs.push(JsonValue.Object(move kv1))
+
+    let kv2: Map<str, JsonValue> = Map.new()
+    kv2.insert("key", JsonValue.Str("service.version"))
+    kv2.insert("value", OtelAttrValue.Str(TELEMETRY_VERSION).to_otlp_any_value())
+    res_attrs.push(JsonValue.Object(move kv2))
+
+    let resource: Map<str, JsonValue> = Map.new()
+    resource.insert("attributes", JsonValue.Array(move res_attrs))
+
+    let scope: Map<str, JsonValue> = Map.new()
+    scope.insert("name", JsonValue.Str("bloodytools.telemetry"))
+    scope.insert("version", JsonValue.Str(TELEMETRY_VERSION))
+
+    let spans_arr: Vec<JsonValue> = Vec.with_capacity(c.spans.len())
+    for s in c.spans { spans_arr.push(s.to_otlp_json()) }
+
+    let scope_span: Map<str, JsonValue> = Map.new()
+    scope_span.insert("scope", JsonValue.Object(move scope))
+    scope_span.insert("spans", JsonValue.Array(move spans_arr))
+
+    let resource_span: Map<str, JsonValue> = Map.new()
+    resource_span.insert("resource", JsonValue.Object(move resource))
+    resource_span.insert("scopeSpans", JsonValue.Array([JsonValue.Object(move scope_span)]))
+
+    let root: Map<str, JsonValue> = Map.new()
+    root.insert("resourceSpans", JsonValue.Array([JsonValue.Object(move resource_span)]))
+    JsonValue.Object(move root)
+}
+
+test "otlp json matches opentelemetry v1 traces schema" {
+    let collector = OtlpTraceCollector.new("bloodytools-test")
+    collector.record_span(
+        "tool_lattice.plan_turn",
+        450000,
+        OtelStatusCode.Ok,
+        .None,
+        [
+            OtelAttr { key: "tool_lattice.compact_tokens", value: OtelAttrValue.Int(158) },
+            OtelAttr { key: "tool_lattice.kv_cache_hit", value: OtelAttrValue.Bool(true) },
+        ],
+    )
+    let otlp = collector.to_otlp_json().to_canonical_json()
+    assert otlp.contains("\"resourceSpans\"")
+    assert otlp.contains("\"scopeSpans\"")
+    assert otlp.contains("\"tool_lattice.plan_turn\"")
+    assert otlp.contains("\"intValue\":\"158\"")
+    assert otlp.contains("\"boolValue\":true")
+    assert collector.spans[0].trace_id.len() == 32
+    assert collector.spans[0].span_id.len() == 16
+}

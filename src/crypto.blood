@@ -1,0 +1,303 @@
+namespace bloodytools
+
+// Pure-Blood FIPS 180-4 SHA-256, deterministic RFC 8259 JSON escaping,
+// ASCII helpers, and 64-bit FNV-1a feature hashing.
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+]
+
+const HEX_LOWER: [u8; 16] = b"0123456789abcdef"
+
+@overflow(wrap)
+pub fn sha256_bytes(data: [u8]) -> [u8; 32] {
+    let h0: u32 = 0x6a09e667u32
+    let h1: u32 = 0xbb67ae85u32
+    let h2: u32 = 0x3c6ef372u32
+    let h3: u32 = 0xa54ff53au32
+    let h4: u32 = 0x510e527fu32
+    let h5: u32 = 0x9b05688cu32
+    let h6: u32 = 0x1f83d9abu32
+    let h7: u32 = 0x5be0cd19u32
+
+    let bit_len: u64 = data.len() * 8u64
+    let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() + 72)
+    msg.push_bytes(data)
+    msg.push_byte(0x80u8)
+    while (msg.len() % 64) != 56 {
+        msg.push_byte(0x00u8)
+    }
+    msg.push_u64_be(bit_len)
+
+    let raw: [u8] = msg.view_of()
+    let blocks: u64 = raw.len() / 64
+    let w: [u32; 64] = [0u32; 64]
+
+    for blk in 0..blocks {
+        let base: u64 = blk * 64
+        for i in 0u64..16u64 {
+            let off: u64 = base + i * 4
+            let b0: u32 = raw[off].to_u32()
+            let b1: u32 = raw[off + 1].to_u32()
+            let b2: u32 = raw[off + 2].to_u32()
+            let b3: u32 = raw[off + 3].to_u32()
+            w[i] = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+        }
+        for i in 16u64..64u64 {
+            let w15: u32 = w[i - 15]
+            let w2: u32 = w[i - 2]
+            let s0: u32 = w15.rotate_right(7u32) ^ w15.rotate_right(18u32) ^ (w15 >> 3u32)
+            let s1: u32 = w2.rotate_right(17u32) ^ w2.rotate_right(19u32) ^ (w2 >> 10u32)
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1
+        }
+
+        let a: u32 = h0
+        let b: u32 = h1
+        let c: u32 = h2
+        let d: u32 = h3
+        let e: u32 = h4
+        let f: u32 = h5
+        let g: u32 = h6
+        let hh: u32 = h7
+
+        for i in 0u64..64u64 {
+            let s1: u32 = e.rotate_right(6u32) ^ e.rotate_right(11u32) ^ e.rotate_right(25u32)
+            let ch: u32 = (e & f) ^ ((~e) & g)
+            let temp1: u32 = hh + s1 + ch + SHA256_K[i] + w[i]
+            let s0: u32 = a.rotate_right(2u32) ^ a.rotate_right(13u32) ^ a.rotate_right(22u32)
+            let maj: u32 = (a & b) ^ (a & c) ^ (b & c)
+            let temp2: u32 = s0 + maj
+
+            hh = g
+            g = f
+            f = e
+            e = d + temp1
+            d = c
+            c = b
+            b = a
+            a = temp1 + temp2
+        }
+
+        h0 += a
+        h1 += b
+        h2 += c
+        h3 += d
+        h4 += e
+        h5 += f
+        h6 += g
+        h7 += hh
+    }
+
+    let words: [u32; 8] = [h0, h1, h2, h3, h4, h5, h6, h7]
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..8u64 {
+        let word: u32 = words[i]
+        out[i * 4] = ((word >> 24u32) & 0xffu32).to_u8()
+        out[i * 4 + 1] = ((word >> 16u32) & 0xffu32).to_u8()
+        out[i * 4 + 2] = ((word >> 8u32) & 0xffu32).to_u8()
+        out[i * 4 + 3] = (word & 0xffu32).to_u8()
+    }
+    out
+}
+
+/// Lowercase 64-character hexadecimal SHA-256 digest of a raw byte slice.
+pub fn sha256_hex_bytes(data: [u8]) -> str {
+    let digest: [u8; 32] = sha256_bytes(data)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    for i in 0u64..32u64 {
+        let b: u8 = digest[i]
+        out.push_byte(HEX_LOWER[(b >> 4u8).to_u64()])
+        out.push_byte(HEX_LOWER[(b & 0x0fu8).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+/// Lowercase 64-character hexadecimal SHA-256 digest of a UTF-8 string.
+pub fn sha256_hex(input: str) -> str {
+    sha256_hex_bytes(input)
+}
+
+/// Deterministic RFC 8259 JSON string escaping into an existing byte buffer.
+pub fn push_json_escaped(mut out: std.bytes.Bytes, input: str) {
+    out.push_byte('"')
+    let bytes: [u8] = input
+    let start: u64 = 0
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b == '"' || b == '\\' || b < 0x20u8 {
+            if i > start {
+                out.push_bytes(bytes[start..i])
+            }
+            if b == '"' {
+                out.push_bytes(b"\\\"")
+            } else if b == '\\' {
+                out.push_bytes(b"\\\\")
+            } else if b == '\n' {
+                out.push_bytes(b"\\n")
+            } else if b == '\r' {
+                out.push_bytes(b"\\r")
+            } else if b == '\t' {
+                out.push_bytes(b"\\t")
+            } else {
+                out.push_bytes(b"\\u00")
+                out.push_byte(HEX_LOWER[(b >> 4u8).to_u64()])
+                out.push_byte(HEX_LOWER[(b & 0x0fu8).to_u64()])
+            }
+            start = i + 1
+        }
+    }
+    if start < bytes.len() {
+        out.push_bytes(bytes[start..bytes.len()])
+    }
+    out.push_byte('"')
+}
+
+/// Deterministic RFC 8259 JSON string escaping.
+pub fn json_escape(input: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(input.len() + 2)
+    push_json_escaped(mut out, input)
+    out.to_str() ?? "\"\""
+}
+
+/// Stable 64-bit FNV-1a hash for deterministic feature hashing and CountSketch.
+@overflow(wrap)
+pub fn fnv1a_64(bytes: [u8]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325u64
+    for i in 0u64..bytes.len() {
+        hash = hash ^ bytes[i].to_u64()
+        hash = hash * 0x100000001b3u64
+    }
+    hash
+}
+
+/// Salted 64-bit FNV-1a hash avoiding temporary buffer allocation in hot loops.
+@overflow(wrap)
+pub fn fnv1a_64_salted(salt: u8, bytes: [u8]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325u64
+    hash = hash ^ salt.to_u64()
+    hash = hash * 0x100000001b3u64
+    for i in 0u64..bytes.len() {
+        hash = hash ^ bytes[i].to_u64()
+        hash = hash * 0x100000001b3u64
+    }
+    hash
+}
+
+/// Fast ASCII lowercase conversion preserving non-ASCII UTF-8 bytes intact.
+pub fn to_ascii_lower(s: str) -> str {
+    let bytes: [u8] = s
+    let has_upper = false
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b >= 'A' && b <= 'Z' {
+            has_upper = true
+            break
+        }
+    }
+    if !has_upper {
+        return s.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Fast ASCII uppercase conversion preserving non-ASCII UTF-8 bytes intact.
+pub fn to_ascii_upper(s: str) -> str {
+    let bytes: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// ASCII case-insensitive equality without allocating.
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    if ba.len() != bb.len() {
+        return false
+    }
+    for i in 0u64..ba.len() {
+        let ca: u8 = if ba[i] >= 'A' && ba[i] <= 'Z' { ba[i] + 32u8 } else { ba[i] }
+        let cb: u8 = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb {
+            return false
+        }
+    }
+    true
+}
+
+/// ASCII byte classification helpers.
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Formats `f64` rounded to 4 decimals cleanly (for compact deterministic output).
+pub fn fmt_f64_2(x: f64) -> str {
+    let rounded: i64 = std.f64.round(x * 100.0).to_i64()
+    let neg = rounded < 0
+    let mag: u64 = if neg { (0i64 - rounded).to_u64() } else { rounded.to_u64() }
+    let whole: u64 = mag / 100
+    let frac: u64 = mag % 100
+    let prefix = if neg { "-" } else { "" }
+    if frac < 10 {
+        "${prefix}${whole}.0${frac}"
+    } else {
+        "${prefix}${whole}.${frac}"
+    }
+}
+
+test "sha256 matches NIST test vectors" {
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+test "json escape and fnv1a are deterministic" {
+    assert json_escape("a\"b\\c\n") == "\"a\\\"b\\\\c\\n\""
+    assert fnv1a_64("hello") == fnv1a_64("hello")
+    assert fnv1a_64("hello") != fnv1a_64("world")
+    assert to_ascii_lower("GitHub.PR_1") == "github.pr_1"
+    assert eq_ignore_ascii_case("Orders.Refund", "orders.refund")
+}

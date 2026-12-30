@@ -1,0 +1,400 @@
+namespace bloodytools
+
+// Zero-dependency RFC 8259 & lenient SLM JSON parser.
+// Survives unescaped regex slashes (`\s`, `\.`), single-quoted strings,
+// Python booleans (`True`/`False`/`None`), and trailing commas.
+
+priv struct JsonParser {
+    bytes: Vec<u8>
+    pos: u64
+    lenient: bool
+}
+
+/// Strict RFC 8259 JSON parser.
+pub fn parse_json(input: str) -> JsonValue fails { LatticeError } {
+    let p = JsonParser { bytes: std.bytes.of_str(input), pos: 0, lenient: false }
+    p.skip_ws()
+    let val = p.parse_value(0)?
+    p.skip_ws()
+    if p.pos != p.bytes.len() {
+        fail LatticeError.InvalidConfig { message: "trailing bytes at offset ${p.pos}" }
+    }
+    val
+}
+
+/// Lenient SLM JSON parser surviving unescaped regex slashes and trailing commas.
+pub fn parse_json_lenient(input: str) -> JsonValue fails { LatticeError } {
+    let p = JsonParser { bytes: std.bytes.of_str(input), pos: 0, lenient: true }
+    p.skip_ws()
+    let val = p.parse_value(0)?
+    p.skip_ws()
+    if p.pos != p.bytes.len() {
+        fail LatticeError.InvalidConfig { message: "trailing bytes at offset ${p.pos}" }
+    }
+    val
+}
+
+/// Lenient prefix parser returning `(value, bytes_consumed)`.
+pub fn parse_json_prefix_lenient(input: str) -> (JsonValue, u64) fails { LatticeError } {
+    let p = JsonParser { bytes: std.bytes.of_str(input), pos: 0, lenient: true }
+    p.skip_ws()
+    let val = p.parse_value(0)?
+    (val, p.pos)
+}
+
+/// Extracts the first balanced JSON object from raw model text (handles markdown fences).
+pub fn extract_first_json_object(text: str) -> Option<JsonValue> {
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '{' {
+            let depth: u64 = 0
+            let in_str = false
+            let escaped = false
+            let j: u64 = i
+            while j < bytes.len() {
+                let c: u8 = bytes[j]
+                if in_str {
+                    if escaped {
+                        escaped = false
+                    } else if c == '\\' {
+                        escaped = true
+                    } else if c == '"' {
+                        in_str = false
+                    }
+                } else if c == '"' {
+                    in_str = true
+                } else if c == '{' {
+                    depth += 1
+                } else if c == '}' {
+                    if depth > 0 { depth -= 1 }
+                    if depth == 0 {
+                        if text.is_char_boundary(i) && text.is_char_boundary(j + 1) {
+                            let slice: view str = text[i..j + 1]
+                            if (try parse_json(slice)).ok() is .Some(v) {
+                                return .Some(v)
+                            }
+                            if (try parse_json_lenient(slice)).ok() is .Some(v2) {
+                                return .Some(v2)
+                            }
+                        }
+                        break
+                    }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn JsonParser.skip_ws(mut p: JsonParser) {
+    while p.pos < p.bytes.len() && is_ascii_ws(p.bytes[p.pos]) {
+        p.pos += 1
+    }
+}
+
+priv fn JsonParser.peek(p: JsonParser) -> Option<u8> {
+    if p.pos < p.bytes.len() { .Some(p.bytes[p.pos]) } else { .None }
+}
+
+priv fn JsonParser.parse_value(mut p: JsonParser, depth: u64) -> JsonValue fails { LatticeError } {
+    if depth > 64 {
+        fail LatticeError.InvalidConfig { message: "JSON nesting depth exceeded" }
+    }
+    p.skip_ws()
+    let .Some(b) = p.peek() else {
+        fail LatticeError.InvalidConfig { message: "unexpected EOF in JSON" }
+    }
+    if b == '{' {
+        p.parse_object(depth + 1)?
+    } else if b == '[' {
+        p.parse_array(depth + 1)?
+    } else if b == '"' || (p.lenient && b == '\'') {
+        JsonValue.Str(p.parse_string(b)?)
+    } else if b == 't' || (p.lenient && b == 'T') {
+        if p.consume_literal(b"true") || (p.lenient && p.consume_literal(b"True")) {
+            JsonValue.Bool(true)
+        } else {
+            fail LatticeError.InvalidConfig { message: "invalid boolean literal at ${p.pos}" }
+        }
+    } else if b == 'f' || (p.lenient && b == 'F') {
+        if p.consume_literal(b"false") || (p.lenient && p.consume_literal(b"False")) {
+            JsonValue.Bool(false)
+        } else {
+            fail LatticeError.InvalidConfig { message: "invalid boolean literal at ${p.pos}" }
+        }
+    } else if b == 'n' || (p.lenient && b == 'N') {
+        if p.consume_literal(b"null") || (p.lenient && p.consume_literal(b"None")) {
+            JsonValue.Null
+        } else {
+            fail LatticeError.InvalidConfig { message: "invalid null literal at ${p.pos}" }
+        }
+    } else if b == '-' || is_ascii_digit(b) {
+        p.parse_number()?
+    } else {
+        fail LatticeError.InvalidConfig { message: "unexpected byte ${b} at offset ${p.pos}" }
+    }
+}
+
+priv fn JsonParser.consume_literal(mut p: JsonParser, lit: [u8]) -> bool {
+    if p.pos + lit.len() > p.bytes.len() {
+        return false
+    }
+    for i in 0u64..lit.len() {
+        if p.bytes[p.pos + i] != lit[i] {
+            return false
+        }
+    }
+    p.pos += lit.len()
+    true
+}
+
+priv fn JsonParser.parse_object(mut p: JsonParser, depth: u64) -> JsonValue fails { LatticeError } {
+    p.pos += 1 // '{'
+    let map: Map<str, JsonValue> = Map.new()
+    p.skip_ws()
+    if p.peek() is .Some(c) && c == '}' {
+        p.pos += 1
+        return JsonValue.Object(move map)
+    }
+    loop () {
+        p.skip_ws()
+        let .Some(q) = p.peek() else {
+            fail LatticeError.InvalidConfig { message: "unterminated JSON object" }
+        }
+        if q == '}' && p.lenient {
+            p.pos += 1
+            break JsonValue.Object(move map)
+        }
+        if q != '"' && !(p.lenient && q == '\'') {
+            fail LatticeError.InvalidConfig { message: "expected string key in object at ${p.pos}" }
+        }
+        let key = p.parse_string(q)?
+        p.skip_ws()
+        let .Some(colon) = p.peek() else {
+            fail LatticeError.InvalidConfig { message: "expected ':' in object" }
+        }
+        if colon != ':' {
+            fail LatticeError.InvalidConfig { message: "expected ':' at offset ${p.pos}" }
+        }
+        p.pos += 1
+        let val = p.parse_value(depth)?
+        map.insert(move key, move val)
+        p.skip_ws()
+        let .Some(sep) = p.peek() else {
+            fail LatticeError.InvalidConfig { message: "unterminated JSON object" }
+        }
+        if sep == ',' {
+            p.pos += 1
+            continue()
+        } else if sep == '}' {
+            p.pos += 1
+            break JsonValue.Object(move map)
+        } else {
+            fail LatticeError.InvalidConfig { message: "expected ',' or '}' at ${p.pos}" }
+        }
+    }
+}
+
+priv fn JsonParser.parse_array(mut p: JsonParser, depth: u64) -> JsonValue fails { LatticeError } {
+    p.pos += 1 // '['
+    let items: Vec<JsonValue> = []
+    p.skip_ws()
+    if p.peek() is .Some(c) && c == ']' {
+        p.pos += 1
+        return JsonValue.Array(move items)
+    }
+    loop () {
+        p.skip_ws()
+        if p.lenient && (p.peek() is .Some(c) && c == ']') {
+            p.pos += 1
+            break JsonValue.Array(move items)
+        }
+        let val = p.parse_value(depth)?
+        items.push(move val)
+        p.skip_ws()
+        let .Some(sep) = p.peek() else {
+            fail LatticeError.InvalidConfig { message: "unterminated JSON array" }
+        }
+        if sep == ',' {
+            p.pos += 1
+            continue()
+        } else if sep == ']' {
+            p.pos += 1
+            break JsonValue.Array(move items)
+        } else {
+            fail LatticeError.InvalidConfig { message: "expected ',' or ']' at ${p.pos}" }
+        }
+    }
+}
+
+priv fn parse_hex4(bytes: [u8], pos: u64) -> Option<u32> {
+    if pos + 4 > bytes.len() {
+        return .None
+    }
+    let acc: u32 = 0
+    for i in 0u64..4u64 {
+        let b: u8 = bytes[pos + i]
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u32() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u32() + 10
+        } else {
+            return .None
+        }
+        acc = (acc << 4u32) | d
+    }
+    .Some(acc)
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+priv fn JsonParser.parse_string(mut p: JsonParser, quote: u8) -> str fails { LatticeError } {
+    p.pos += 1 // opening quote
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while p.pos < p.bytes.len() {
+        let b: u8 = p.bytes[p.pos]
+        if b == quote {
+            p.pos += 1
+            return try { out.to_str()? } catch {
+                std.Malformed { .. } => fail LatticeError.InvalidConfig { message: "invalid UTF-8 in JSON string" }
+            }
+        }
+        if b == '\\' {
+            p.pos += 1
+            if p.pos >= p.bytes.len() {
+                fail LatticeError.InvalidConfig { message: "unterminated escape in JSON string" }
+            }
+            let esc: u8 = p.bytes[p.pos]
+            p.pos += 1
+            if esc == '"' {
+                out.push_byte('"')
+            } else if esc == '\'' && p.lenient {
+                out.push_byte('\'')
+            } else if esc == '\\' {
+                out.push_byte('\\')
+            } else if esc == '/' {
+                out.push_byte('/')
+            } else if esc == 'b' {
+                out.push_byte(0x08u8)
+            } else if esc == 'f' {
+                out.push_byte(0x0cu8)
+            } else if esc == 'n' {
+                out.push_byte('\n')
+            } else if esc == 'r' {
+                out.push_byte('\r')
+            } else if esc == 't' {
+                out.push_byte('\t')
+            } else if esc == 'u' {
+                let .Some(u1) = parse_hex4(p.bytes.view_of(), p.pos) else {
+                    fail LatticeError.InvalidConfig { message: "invalid \\u escape at ${p.pos}" }
+                }
+                p.pos += 4
+                if u1 >= 0xd800u32 && u1 <= 0xdbffu32 && p.pos + 6 <= p.bytes.len()
+                    && p.bytes[p.pos] == '\\' && p.bytes[p.pos + 1] == 'u'
+                {
+                    if parse_hex4(p.bytes.view_of(), p.pos + 2) is .Some(u2)
+                        && u2 >= 0xdc00u32 && u2 <= 0xdfffu32
+                    {
+                        p.pos += 6
+                        let combined: u32 = 0x10000u32 + (((u1 - 0xd800u32) << 10u32) | (u2 - 0xdc00u32))
+                        push_utf8_scalar(mut out, combined)
+                    } else {
+                        push_utf8_scalar(mut out, 0xfffdu32)
+                    }
+                } else {
+                    push_utf8_scalar(mut out, u1)
+                }
+            } else if p.lenient {
+                // Keep literal regex escapes like `\s`, `\.`, `\d` emitted by SLMs.
+                out.push_byte('\\')
+                out.push_byte(esc)
+            } else {
+                fail LatticeError.InvalidConfig { message: "invalid escape sequence at ${p.pos}" }
+            }
+        } else if !p.lenient && b < 0x20u8 {
+            fail LatticeError.InvalidConfig { message: "unescaped control byte in JSON string" }
+        } else {
+            out.push_byte(b)
+            p.pos += 1
+        }
+    }
+    fail LatticeError.InvalidConfig { message: "unterminated JSON string" }
+}
+
+priv fn JsonParser.parse_number(mut p: JsonParser) -> JsonValue fails { LatticeError } {
+    let start: u64 = p.pos
+    let is_float = false
+    if p.peek() is .Some(c) && c == '-' {
+        p.pos += 1
+    }
+    while p.pos < p.bytes.len() && is_ascii_digit(p.bytes[p.pos]) {
+        p.pos += 1
+    }
+    if p.peek() is .Some(c) && c == '.' {
+        is_float = true
+        p.pos += 1
+        while p.pos < p.bytes.len() && is_ascii_digit(p.bytes[p.pos]) {
+            p.pos += 1
+        }
+    }
+    if p.peek() is .Some(c) && (c == 'e' || c == 'E') {
+        is_float = true
+        p.pos += 1
+        if p.peek() is .Some(sign) && (sign == '+' || sign == '-') {
+            p.pos += 1
+        }
+        while p.pos < p.bytes.len() && is_ascii_digit(p.bytes[p.pos]) {
+            p.pos += 1
+        }
+    }
+    let slice: [u8] = p.bytes.view_of()[start..p.pos]
+    let num_str = try { std.text.from_utf8_slice(slice)? } catch {
+        std.Malformed { .. } => fail LatticeError.InvalidConfig { message: "invalid number bytes" }
+    }
+    if is_float {
+        let f = try { std.num.parse_f64(num_str)? } catch {
+            std.Malformed { .. } => fail LatticeError.InvalidConfig { message: "invalid float '$num_str'" }
+        }
+        JsonValue.Float(f)
+    } else {
+        let n = try { std.num.parse_i64(num_str)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } =>
+                fail LatticeError.InvalidConfig { message: "invalid integer '$num_str'" }
+        }
+        JsonValue.Int(n)
+    }
+}
+
+test "strict and lenient json parser handles escapes unicode and regexes" {
+    let strict = parse_json(r#"{"a":1,"b":[true,false,null],"c":"hi\n\u202e"}"#)?
+    let .Some(obj) = strict.as_object_view() else { assert false }
+    assert obj.get_view_str("a") is .Some(v) && v.as_i64() == .Some(1)
+
+    let lenient = parse_json_lenient(r#"{"pattern":"SELECT\s+.*\.\w+", "ok": True,}"#)?
+    let .Some(lobj) = lenient.as_object_view() else { assert false }
+    assert lobj.get_view_str("ok") is .Some(b) && b.as_bool() == .Some(true)
+
+    let extracted = extract_first_json_object("Sure! ```json\n{\"tool\":\"fs.read\",\"args\":{\"path\":\"a.rs\"}}\n```")
+    assert extracted.is_some()
+}

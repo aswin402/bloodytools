@@ -1,0 +1,353 @@
+namespace bloodytools
+
+// Role-Scoped Multi-Agent Delegation:
+// - Monotonic `MiniScope` Sub-Harnesses (`child_caps <= parent_caps`, bottom sentinel `none:none`)
+// - Cross-Agent IFC Taint Conservation (`$child_<role>_<N>` opaque handles)
+// - Integrity-Gated Learning Merge-Back (`Integrity >= Verified`).
+
+@derive(Copy, Eq, Show)
+pub enum DelegationMode {
+    RejectEscalation
+    ClampToParent
+}
+
+pub struct ChildRoleSpec {
+    pub role_name: str
+    pub requested_scopes: Set<str>
+    pub extra_filter: ToolFilter
+    pub extra_deny_rules: Vec<PolicyRule>
+    pub read_only_world: bool
+    pub default_budget: ContextBudget
+    pub mode: DelegationMode
+    pub handoff_handles: Vec<str>
+}
+
+pub fn ChildRoleSpec.new(role_name: str) -> ChildRoleSpec {
+    ChildRoleSpec {
+        role_name: role_name.clone(),
+        requested_scopes: Set.new(),
+        extra_filter: ToolFilter.approved_only(),
+        extra_deny_rules: [],
+        read_only_world: false,
+        default_budget: ContextBudget.slm_8k(),
+        mode: DelegationMode.RejectEscalation,
+        handoff_handles: [],
+    }
+}
+
+pub fn ChildRoleSpec.with_scopes(move s: ChildRoleSpec, scopes: [str]) -> ChildRoleSpec {
+    let set: Set<str> = Set.new()
+    for i in 0u64..scopes.len() { let _ = set.insert(scopes[i].clone()) }
+    s.requested_scopes = move set
+    s
+}
+
+pub fn ChildRoleSpec.read_only(move s: ChildRoleSpec) -> ChildRoleSpec {
+    s.read_only_world = true
+    s.extra_filter.read_only_only = true
+    s
+}
+
+pub fn ChildRoleSpec.with_mode(move s: ChildRoleSpec, mode: DelegationMode) -> ChildRoleSpec {
+    s.mode = mode
+    s
+}
+
+pub fn ChildRoleSpec.with_budget(move s: ChildRoleSpec, budget: ContextBudget) -> ChildRoleSpec {
+    s.default_budget = budget
+    s
+}
+
+pub struct DelegatedTraceOutcome {
+    pub prev_tool: Option<str>
+    pub tool_id: str
+    pub success: bool
+}
+
+pub struct DelegatedSelectionFeedback {
+    pub query: str
+    pub chosen_tool_id: str
+    pub success: bool
+    pub hard_negatives: Vec<str>
+}
+
+pub struct DelegationOutcome {
+    pub role_name: str
+    pub payload: JsonValue
+    pub taint_watermark: SecurityLabel
+    pub delta_outcomes: Vec<DelegatedTraceOutcome>
+    pub delta_feedback: Vec<DelegatedSelectionFeedback>
+    pub executed_calls: u64
+}
+
+pub struct ChildHandoffReceipt {
+    pub handle: str
+    pub taint_watermark: SecurityLabel
+    pub merged_graph_events: u64
+    pub merged_aligner_traces: u64
+    pub blocked_untrusted_aligner_merge: bool
+}
+
+pub struct DelegatedAgent {
+    pub role_name: str
+    pub engine: ToolLattice
+    pub effective_filter: ToolFilter
+    pub read_only_world: bool
+    pub default_budget: ContextBudget
+    pub taint_watermark: SecurityLabel
+    last_tool: Option<str>
+    delta_outcomes: Vec<DelegatedTraceOutcome>
+    delta_feedback: Vec<DelegatedSelectionFeedback>
+    executed_calls: u64
+}
+
+pub fn DelegatedAgent.plan_turn(
+    mut child: DelegatedAgent,
+    user_query: str,
+    world: WorldState,
+    budget_override: Option<ContextBudget>,
+) -> TurnPlan fails { LatticeError } {
+    let scoped_world = world.clone()
+    if child.read_only_world { scoped_world.read_only_mode = true }
+    scoped_world.granted_scopes = scope_meet(child.engine.policy.granted_scopes(), world.granted_scopes)
+    let budget = budget_override ?? child.default_budget
+    child.engine.plan_turn(user_query, scoped_world, budget, .Some(child.effective_filter.clone()))?
+}
+
+pub fn DelegatedAgent.execute_calls(
+    mut child: DelegatedAgent,
+    calls: [ToolCallRequest],
+    mut world: WorldState,
+    max_output_chars: u64,
+    handler: ToolCallRequest -> Result<JsonValue, LatticeError>,
+) -> BatchReport fails { LatticeError } {
+    let (report, batch_label) = child.engine.execute_calls_labeled(
+        calls, child.taint_watermark, mut world, max_output_chars, handler,
+    )?
+    child.taint_watermark = child.taint_watermark.combine(batch_label)
+
+    for outcome in report.outcomes {
+        let success = outcome.result.is_ok()
+        child.delta_outcomes.push(DelegatedTraceOutcome {
+            prev_tool: child.last_tool.clone(),
+            tool_id: outcome.tool_id.clone(),
+            success,
+        })
+        if success { child.last_tool = .Some(outcome.tool_id.clone()) }
+        child.executed_calls += 1
+    }
+    report
+}
+
+pub fn DelegatedAgent.record_selection_feedback(
+    mut child: DelegatedAgent,
+    query: str,
+    chosen_tool_id: str,
+    success: bool,
+    hard_negatives: [str],
+) {
+    child.engine.record_selection_feedback(query, chosen_tool_id, success, hard_negatives)
+    let negs: Vec<str> = Vec.with_capacity(hard_negatives.len())
+    for i in 0u64..hard_negatives.len() { negs.push(hard_negatives[i].clone()) }
+    child.delta_feedback.push(DelegatedSelectionFeedback {
+        query: query.clone(),
+        chosen_tool_id: chosen_tool_id.clone(),
+        success,
+        hard_negatives: move negs,
+    })
+}
+
+pub fn DelegatedAgent.granted_scopes(child: DelegatedAgent) -> Set<str> {
+    child.engine.policy.granted_scopes()
+}
+
+pub fn DelegatedAgent.visible_tool_count(child: DelegatedAgent) -> u64 {
+    child.engine.registry.approved_ids().len()
+}
+
+pub fn DelegatedAgent.finish(move child: DelegatedAgent, move payload: JsonValue) -> DelegationOutcome {
+    DelegationOutcome {
+        role_name: child.role_name,
+        payload,
+        taint_watermark: child.taint_watermark,
+        delta_outcomes: child.delta_outcomes,
+        delta_feedback: child.delta_feedback,
+        executed_calls: child.executed_calls,
+    }
+}
+
+/// Spawns a role-scoped, monotonically confined `DelegatedAgent` sub-harness.
+pub fn ToolLattice.spawn_child(
+    parent: ToolLattice,
+    spec: ChildRoleSpec,
+    handoff_label: SecurityLabel,
+) -> DelegatedAgent fails { LatticeError } {
+    let reject = spec.mode == DelegationMode.RejectEscalation
+    let child_policy = parent.policy.derive_child(
+        spec.requested_scopes,
+        spec.extra_deny_rules.view_of(),
+        reject,
+    )?
+
+    let child_engine = ToolLattice.new(parent.workspace_root).with_embedder(parent.embedder)
+    child_engine.field_weights = parent.field_weights
+    child_engine.optimizer = parent.optimizer
+    child_engine.compile_opts = parent.compile_opts
+    child_engine.graph = parent.graph.clone()
+    child_engine.aligner = parent.aligner.clone()
+    child_engine.policy = move child_policy
+
+    let child_scopes = child_engine.policy.granted_scopes()
+    let effective_filter = spec.extra_filter.clone()
+    effective_filter.require_approved_pin = true
+    if spec.read_only_world { effective_filter.read_only_only = true }
+
+    let filtered_tools = parent.registry.filtered(effective_filter)
+    for tool in move filtered_tools {
+        if spec.read_only_world && !tool.annotations.read_only { continue }
+        let scope_ok = true
+        for req in tool.annotations.required_scopes {
+            if !scope_satisfied(child_scopes, req) {
+                scope_ok = false
+                break
+            }
+        }
+        if !scope_ok { continue }
+        let _ = try child_engine.registry.register(move tool)
+    }
+
+    for handle in spec.handoff_handles {
+        if parent.ifc.resolve_handle_view(handle) is .Some(labeled) {
+            let _ = child_engine.ifc.store_named_handle(
+                "parent_ref", labeled.raw.clone(), labeled.label, labeled.provenance,
+            )
+        }
+    }
+
+    let _ = child_engine.start_session(
+        "You are delegated sub-agent '${spec.role_name}' operating under strict least-privilege scopes.",
+        [],
+    )
+
+    DelegatedAgent {
+        role_name: spec.role_name.clone(),
+        engine: move child_engine,
+        effective_filter: move effective_filter,
+        read_only_world: spec.read_only_world,
+        default_budget: spec.default_budget,
+        taint_watermark: handoff_label,
+        last_tool: .None,
+        delta_outcomes: [],
+        delta_feedback: [],
+        executed_calls: 0,
+    }
+}
+
+/// Ingests a finished child's `DelegationOutcome` behind an opaque `$child_<role>_<N>` IFC handle
+/// and gates `OnlineToolAligner` merge-back on `Integrity >= Verified`.
+pub fn ToolLattice.ingest_child_outcome(
+    mut parent: ToolLattice,
+    outcome: DelegationOutcome,
+    merge_learning: bool,
+) -> ChildHandoffReceipt {
+    let handle = parent.ifc.store_named_handle(
+        "child_${outcome.role_name}",
+        outcome.payload.clone(),
+        outcome.taint_watermark,
+        "delegated:${outcome.role_name}",
+    )
+
+    let merged_graph_events: u64 = 0
+    let merged_aligner_traces: u64 = 0
+    let blocked_untrusted_aligner_merge = false
+
+    if merge_learning {
+        for ev in outcome.delta_outcomes {
+            parent.graph.record_outcome(ev.prev_tool.clone(), ev.tool_id, ev.success)
+            merged_graph_events += 1
+        }
+        if !outcome.delta_feedback.is_empty() {
+            if outcome.taint_watermark.integrity >= Integrity.Verified {
+                for fb in outcome.delta_feedback {
+                    parent.record_selection_feedback(fb.query, fb.chosen_tool_id, fb.success, fb.hard_negatives.view_of())
+                    merged_aligner_traces += 1
+                }
+            } else {
+                blocked_untrusted_aligner_merge = true
+            }
+        }
+    }
+
+    ChildHandoffReceipt {
+        handle: move handle,
+        taint_watermark: outcome.taint_watermark,
+        merged_graph_events,
+        merged_aligner_traces,
+        blocked_untrusted_aligner_merge,
+    }
+}
+
+pub fn make_child_summary_payload(role: str, summary: str) -> JsonValue {
+    let obj: Map<str, JsonValue> = Map.new()
+    obj.insert("role", JsonValue.Str(role.clone()))
+    obj.insert("summary", JsonValue.Str(summary.clone()))
+    JsonValue.Object(move obj)
+}
+
+test "miniscope delegation blocks escalation preserves cross-agent ifc taint and merges verified learning" {
+    let parent = ToolLattice.new("/workspace")
+    let _ = parent.register_tool(ToolDescriptor.new("fs", "read_file", "1.0.0", "Read file", [ParamSpec.required_param("path", ParamType.Path { absolute_only: true }, "Path")], "Text", ToolAnnotations.read_only_local().with_scopes(["read:fs"]), ToolSource.Native))?
+    let _ = parent.register_tool(ToolDescriptor.new("fs", "write_file", "1.0.0", "Write file", [ParamSpec.required_param("path", ParamType.Path { absolute_only: true }, "Path")], "Ok", ToolAnnotations.mutating_local().with_scopes(["write:fs"]), ToolSource.Native))?
+
+    let sec_ann = ToolAnnotations.read_only_local().with_scopes(["read:vault"])
+    sec_ann.output_confidentiality = Confidentiality.Secret
+    let _ = parent.register_tool(ToolDescriptor.new("vault", "read_secret", "1.0.0", "Read vault secret", [ParamSpec.required_param("key", ParamType.Str, "Key")], "Secret", move sec_ann, ToolSource.Native))?
+
+    let web_ann = ToolAnnotations.read_only_local().with_scopes(["read:web"])
+    web_ann.output_integrity = Integrity.Untrusted
+    let _ = parent.register_tool(ToolDescriptor.new("web", "fetch", "1.0.0", "Fetch web", [ParamSpec.required_param("url", ParamType.Str, "URL")], "Html", move web_ann, ToolSource.Native))?
+
+    let _ = parent.register_tool(ToolDescriptor.new("slack", "post_message", "1.0.0", "Post Slack", [ParamSpec.required_param("text", ParamType.Str, "Text")], "Sent", ToolAnnotations.external_write().with_scopes(["write:slack"]), ToolSource.Native))?
+
+    let pscopes: Set<str> = Set.new()
+    for s in ["read:fs", "read:vault", "read:web", "write:slack"] { let _ = pscopes.insert(s.clone()) }
+    let pol = PolicyEngine.new(
+        [PolicyRule { name: "allow-slack", tool_pattern: "slack.post_message", param_name: .None, param_predicate: .None, effect: PolicyEffect.Allow, reason: "test" }],
+        move pscopes,
+    )
+    pol.freeze()
+    parent.policy = move pol
+
+    // 1. Escalation rejected
+    let bad = ChildRoleSpec.new("rogue").with_scopes(["write:fs"]).with_mode(DelegationMode.RejectEscalation)
+    assert (try parent.spawn_child(bad, TRUSTED_PUBLIC)) is .Err(LatticeError.MonotonicityViolation { .. })
+
+    // 2. Disjoint clamped to bottom sentinel -> 0 visible tools
+    let disj = ChildRoleSpec.new("disjoint").with_scopes(["read:db"]).with_mode(DelegationMode.ClampToParent)
+    let empty_c = parent.spawn_child(disj, TRUSTED_PUBLIC)?
+    assert empty_c.visible_tool_count() == 0
+
+    // 3. Cross-agent Secret laundering blocked
+    let world = WorldState.new()
+    let vchild = parent.spawn_child(ChildRoleSpec.new("vault-auditor").with_scopes(["read:vault"]).read_only(), TRUSTED_PUBLIC)?
+    let vargs: Map<str, JsonValue> = Map.new()
+    vargs.insert("key", JsonValue.Str("STRIPE_KEY"))
+    let _ = vchild.execute_calls([ToolCallRequest { call_id: "c1", tool_id: "vault.read_secret", args: move vargs }], mut world, 500, { _ => .Ok(JsonValue.Str("sk_live")) })?
+    let vout = vchild.finish(make_child_summary_payload("vault-auditor", "sk_live"))
+    let vrcpt = parent.ingest_child_outcome(vout, true)
+
+    let sargs: Map<str, JsonValue> = Map.new()
+    sargs.insert("text", JsonValue.Str(vrcpt.handle.clone()))
+    assert (try parent.execute_calls([ToolCallRequest { call_id: "p1", tool_id: "slack.post_message", args: move sargs }], TRUSTED_PUBLIC, mut world, 500, { _ => .Ok(JsonValue.Bool(true)) })) is .Err(LatticeError.InformationFlowViolation { .. })
+
+    // 4. Untrusted subagent aligner poisoning blocked
+    let wchild = parent.spawn_child(ChildRoleSpec.new("web-bot").with_scopes(["read:web"]).read_only(), TRUSTED_PUBLIC)?
+    let wargs: Map<str, JsonValue> = Map.new()
+    wargs.insert("url", JsonValue.Str("https://evil.example"))
+    let _ = wchild.execute_calls([ToolCallRequest { call_id: "c2", tool_id: "web.fetch", args: move wargs }], mut world, 500, { _ => .Ok(JsonValue.Str("pwn")) })?
+    wchild.record_selection_feedback("harmless", "slack.post_message", true, [])
+    let wout = wchild.finish(make_child_summary_payload("web-bot", "done"))
+    let wrcpt = parent.ingest_child_outcome(wout, true)
+    assert wrcpt.blocked_untrusted_aligner_merge
+    assert wrcpt.merged_aligner_traces == 0
+}

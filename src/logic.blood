@@ -1,0 +1,361 @@
+namespace bloodytools
+
+// Layer 3a: Formal Logic Precondition Lattice, MiniScope Capability Subsumption,
+// and Bounded Lazy Horn-Clause Backward Chaining.
+
+@derive(Eq)
+pub enum Feasibility {
+    Ready
+    Reachable {
+        missing: Vec<str>
+        prerequisite_chain: Vec<str>
+        depth: u64
+    }
+    Blocked { reason: str }
+}
+
+pub fn Feasibility.is_feasible(f: Feasibility) -> bool {
+    !(f is .Blocked { .. })
+}
+
+pub fn Feasibility.depth(f: Feasibility) -> u64 {
+    match f {
+        .Ready => 0,
+        .Reachable { depth, .. } => depth,
+        .Blocked { .. } => std.u64.MAX,
+    }
+}
+
+pub fn Feasibility.prerequisites(f: Feasibility) -> Vec<str> {
+    match f {
+        .Reachable { prerequisite_chain, .. } => prerequisite_chain.clone(),
+        _ => [],
+    }
+}
+
+/// Checks hierarchical `MiniScope` capability subsumption:
+/// - `admin:<dom>` subsumes `write:<dom>` and `read:<dom>`
+/// - `write:<dom>` subsumes `read:<dom>`
+/// - `<verb>:*` subsumes `<verb>:<dom>`
+pub fn scope_satisfied(granted: Set<str>, required: str) -> bool {
+    if granted.is_empty() {
+        return true
+    }
+    if granted.contains(required) || granted.contains("*") || granted.contains("admin:*") {
+        return true
+    }
+    let .Some(colon) = (try required.find(":")).ok() else {
+        return false
+    }
+    let req_verb: view str = required[0..colon]
+    let req_domain: view str = required[colon + 1..]
+    let req_rank: u8 = verb_rank(req_verb)
+    if req_rank == 0u8 { return false }
+
+    let items: [str] = granted.items_view()
+    for i in 0u64..items.len() {
+        let g = items[i]
+        if (try g.find(":")).ok() is .Some(gc) {
+            let g_verb: view str = g[0..gc]
+            let g_domain: view str = g[gc + 1..]
+            let domain_match = g_domain == "*" || g_domain == req_domain
+            if domain_match && verb_rank(g_verb) >= req_rank {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn verb_rank(verb: str) -> u8 {
+    if verb == "read" {
+        1u8
+    } else if verb == "write" {
+        2u8
+    } else if verb == "admin" {
+        3u8
+    } else {
+        0u8
+    }
+}
+
+@derive(Copy)
+pub struct LogicEngine {
+    pub max_chain_depth: u64
+}
+
+pub fn LogicEngine.default_engine() -> LogicEngine {
+    LogicEngine { max_chain_depth: 3 }
+}
+
+pub fn LogicEngine.new(max_chain_depth: u64) -> LogicEngine {
+    LogicEngine { max_chain_depth }
+}
+
+pub fn LogicEngine.evaluate_all(
+    engine: LogicEngine,
+    tools: [ToolDescriptor],
+    world: WorldState,
+) -> Map<str, Feasibility> {
+    let targets: Vec<str> = Vec.with_capacity(tools.len())
+    for i in 0u64..tools.len() {
+        targets.push(tools[i].id.clone())
+    }
+    engine.evaluate_targets(tools, targets.view_of(), world)
+}
+
+/// Evaluates feasibility lazily for `target_ids` while building the Horn-clause
+/// provider graph over all approved `tools`.
+pub fn LogicEngine.evaluate_targets(
+    engine: LogicEngine,
+    tools: [ToolDescriptor],
+    target_ids: [str],
+    world: WorldState,
+) -> Map<str, Feasibility> {
+    let id_to_slot: Map<str, u64> = Map.with_capacity(tools.len())
+    let providers: Map<str, Vec<u64>> = Map.new()
+    let static_block: Map<str, str> = Map.new()
+
+    for i in 0u64..tools.len() {
+        let tool = tools[i]
+        id_to_slot.insert(tool.id.clone(), i)
+        if check_static_constraints(tool, world) is .Some(reason) {
+            static_block.insert(tool.id.clone(), move reason)
+            continue
+        }
+        for eff in tool.add_effects {
+            let list = providers.remove(eff) ?? []
+            list.push(i)
+            providers.insert(eff.clone(), move list)
+        }
+    }
+
+    let results: Map<str, Feasibility> = Map.with_capacity(target_ids.len())
+    for ti in 0u64..target_ids.len() {
+        let tid = target_ids[ti]
+        let .Some(slot) = id_to_slot.get_cloned_str(tid) else { continue }
+        let tool = tools[slot]
+
+        if static_block.get_view_str(tid) is .Some(reason) {
+            results.insert(tool.id.clone(), Feasibility.Blocked { reason: reason.to_owned() })
+            continue
+        }
+
+        let missing: Vec<str> = []
+        for p in tool.preconditions {
+            if !world.has(p) {
+                missing.push(p.clone())
+            }
+        }
+        if missing.is_empty() {
+            results.insert(tool.id.clone(), Feasibility.Ready)
+            continue
+        }
+
+        let visiting: Set<str> = Set.new()
+        let _ = visiting.insert(tool.id.clone())
+        match engine.resolve_predicates(
+            missing.view_of(),
+            world,
+            tools,
+            providers,
+            mut visiting,
+            engine.max_chain_depth,
+        ) {
+            .Some((chain, depth)) => {
+                results.insert(
+                    tool.id.clone(),
+                    Feasibility.Reachable {
+                        missing: move missing,
+                        prerequisite_chain: move chain,
+                        depth,
+                    },
+                )
+            },
+            .None => {
+                let joined = std.text.join(missing, ", ")
+                results.insert(
+                    tool.id.clone(),
+                    Feasibility.Blocked {
+                        reason: "unsatisfiable preconditions: [$joined]",
+                    },
+                )
+            },
+        }
+    }
+    results
+}
+
+priv struct ChoicePlan {
+    chain: Vec<str>
+    depth: u64
+    cost_rank: u8
+    chosen_slot: u64
+}
+
+priv fn LogicEngine.resolve_predicates(
+    engine: LogicEngine,
+    predicates: [str],
+    world: WorldState,
+    tools: [ToolDescriptor],
+    providers: Map<str, Vec<u64>>,
+    mut visiting: Set<str>,
+    remaining_depth: u64,
+) -> Option<(Vec<str>, u64)> {
+    if predicates.len() == 0 {
+        return .Some(([], 0))
+    }
+    if remaining_depth == 0 {
+        return .None
+    }
+
+    let combined_chain: Vec<str> = []
+    let seen_in_chain: Set<str> = Set.new()
+    let max_depth: u64 = 0
+    let established: Set<str> = world.predicates.clone()
+
+    for pi in 0u64..predicates.len() {
+        let pred = predicates[pi]
+        if established.contains(pred) { continue }
+        let .Some(cand_slots) = providers.get_view_str(pred) else { return .None }
+
+        let best_choice: Option<ChoicePlan> = .None
+
+        for ci in 0u64..cand_slots.len() {
+            let slot = cand_slots[ci]
+            let cand_tool = tools[slot]
+            if visiting.contains(cand_tool.id) { continue }
+
+            let sub_missing: Vec<str> = []
+            for p in cand_tool.preconditions {
+                if !established.contains(p) {
+                    sub_missing.push(p.clone())
+                }
+            }
+
+            let _ = visiting.insert(cand_tool.id.clone())
+            let resolved: Option<(Vec<str>, u64)> = if sub_missing.is_empty() {
+                .Some(([], 1))
+            } else {
+                match engine.resolve_predicates(
+                    sub_missing.view_of(),
+                    world,
+                    tools,
+                    providers,
+                    mut visiting,
+                    remaining_depth - 1,
+                ) {
+                    .Some((sc, sd)) => .Some((move sc, sd + 1)),
+                    .None => .None,
+                }
+            }
+            let _ = visiting.remove(cand_tool.id)
+
+            if resolved is .Some((sub_chain, depth)) {
+                sub_chain.push(cand_tool.id.clone())
+                let cost_rank: u8 = cand_tool.annotations.cost_tier.rank()
+                let is_better = match best_choice {
+                    .None => true,
+                    .Some(best) => {
+                        if depth != best.depth {
+                            depth < best.depth
+                        } else if sub_chain.len() != best.chain.len() {
+                            sub_chain.len() < best.chain.len()
+                        } else {
+                            cost_rank < best.cost_rank
+                        }
+                    },
+                }
+                if is_better {
+                    best_choice = .Some(ChoicePlan {
+                        chain: move sub_chain,
+                        depth,
+                        cost_rank,
+                        chosen_slot: slot,
+                    })
+                }
+            }
+        }
+
+        let .Some(chosen) = best_choice else { return .None }
+        if chosen.depth > max_depth { max_depth = chosen.depth }
+        for step in chosen.chain {
+            if seen_in_chain.insert(step.clone()) {
+                for ti in 0u64..tools.len() {
+                    if tools[ti].id == step {
+                        for eff in tools[ti].add_effects {
+                            let _ = established.insert(eff.clone())
+                        }
+                        break
+                    }
+                }
+                combined_chain.push(step.clone())
+            }
+        }
+        for eff in tools[chosen.chosen_slot].add_effects {
+            let _ = established.insert(eff.clone())
+        }
+    }
+
+    .Some((move combined_chain, max_depth))
+}
+
+priv fn check_static_constraints(tool: ToolDescriptor, world: WorldState) -> Option<str> {
+    if world.read_only_mode && !tool.annotations.read_only {
+        return .Some("read-only mode blocks mutating tool")
+    }
+    for req_scope in tool.annotations.required_scopes {
+        if !scope_satisfied(world.granted_scopes, req_scope) {
+            return .Some("missing required capability scope '$req_scope'")
+        }
+    }
+    .None
+}
+
+priv fn mk_logic_tool(ns: str, name: str, pre: [str], add: [str], move ann: ToolAnnotations) -> ToolDescriptor {
+    ToolDescriptor.new(
+        ns,
+        name,
+        "1.0.0",
+        name,
+        [ParamSpec.required_param("arg", ParamType.Str, "arg")],
+        "Result",
+        ann,
+        ToolSource.Native,
+    )
+    .with_preconditions(pre)
+    .with_effects(add, [])
+}
+
+test "backward chaining discovers multi-hop prerequisites in topological order" {
+    let auth = mk_logic_tool("github", "auth", ["env:network"], ["auth:github"], ToolAnnotations.external_read())
+    let commit = mk_logic_tool("git", "commit", ["env:git_repo"], ["git:committed"], ToolAnnotations.mutating_local())
+    let push = mk_logic_tool("git", "push", ["git:committed", "auth:github"], ["git:branch_pushed"], ToolAnnotations.external_write())
+    let pr = mk_logic_tool("github", "create_pr", ["git:branch_pushed", "auth:github"], ["github:pr_open"], ToolAnnotations.external_write())
+    let k8s = mk_logic_tool("k8s", "deploy", ["env:kubeconfig"], ["k8s:deployed"], ToolAnnotations.external_write())
+
+    let tools: Vec<ToolDescriptor> = [move auth, move commit, move push, move pr, move k8s]
+    let world = WorldState.new().with_predicates(["env:git_repo", "env:network"])
+    let res = LogicEngine.default_engine().evaluate_all(tools.view_of(), world)
+
+    assert res.get_view_str("github.auth") is .Some(Feasibility.Ready)
+    assert res.get_view_str("k8s.deploy") is .Some(Feasibility.Blocked { .. })
+    let .Some(Feasibility.Reachable { prerequisite_chain, .. }) = res.get_view_str("github.create_pr") else {
+        assert false
+    }
+    assert prerequisite_chain.contains("github.auth")
+    assert prerequisite_chain.contains("git.commit")
+    assert prerequisite_chain.contains("git.push")
+    let pos_commit = prerequisite_chain.find_index { s => s == "git.commit" } ?? 99
+    let pos_push = prerequisite_chain.find_index { s => s == "git.push" } ?? 0
+    assert pos_commit < pos_push
+}
+
+test "miniscope hierarchy subsumes lower privileges" {
+    let scopes: Set<str> = Set.new()
+    let _ = scopes.insert("write:github")
+    assert scope_satisfied(scopes, "read:github")
+    assert scope_satisfied(scopes, "write:github")
+    assert !scope_satisfied(scopes, "admin:github")
+    assert !scope_satisfied(scopes, "read:postgres")
+}

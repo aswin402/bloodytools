@@ -1,0 +1,465 @@
+namespace bloodytools
+
+// Zero-dependency pure-Blood HTTP/1.1 client built directly on `std.sys.Net`.
+// Shared across:
+// - Live Ollama / OpenAI-compatible SLM/LLM evaluation & neural embeddings
+// - Live MCP Streamable HTTP 2025-03-26 transport (JSON + SSE frames)
+// - Proxy-free UTCP direct HTTP tool execution
+// - Live OTLP/HTTP trace export (`flush_otlp_http`)
+
+@derive(Eq)
+pub struct ParsedHttpUrl {
+    pub host_port: str
+    pub host_header: str
+    pub path_and_query: str
+}
+
+/// Parses an HTTP URL (`http://127.0.0.1:8080/mcp` or `127.0.0.1:11434/api/chat`).
+pub fn parse_http_url(raw: str) -> ParsedHttpUrl fails { LatticeError } {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("https://") {
+        fail LatticeError.InvalidConfig {
+            message: "zero-dependency core HTTP client supports plain http:// (use a local TLS proxy for https://): $trimmed",
+        }
+    }
+    let without_scheme = (try trimmed.strip_prefix("http://")).ok() ?? trimmed.clone()
+    let (authority, path_and_query): (str, str) = match (try without_scheme.find("/")).ok() {
+        .Some(idx) => {
+            let a: str = {
+                let s: view str = without_scheme[0..idx]
+                s.to_owned()
+            }
+            let p: str = {
+                let s: view str = without_scheme[idx..]
+                s.to_owned()
+            }
+            (move a, move p)
+        },
+        .None => (without_scheme.clone(), "/"),
+    }
+    if authority.is_empty() {
+        fail LatticeError.InvalidConfig {
+            message: "empty HTTP host in URL '$raw'",
+        }
+    }
+    let host_port: str = if authority.contains(":") {
+        authority.clone()
+    } else {
+        "${authority}:80"
+    }
+    ParsedHttpUrl {
+        host_port: move host_port,
+        host_header: move authority,
+        path_and_query: move path_and_query,
+    }
+}
+
+/// Parses `host:port` into `std.sys.SocketAddr`, mapping `localhost` -> `127.0.0.1`.
+pub fn parse_socket_addr_loose(host_port: str) -> std.sys.SocketAddr fails { LatticeError } {
+    let t = host_port.trim()
+    if (try t.strip_prefix("localhost:")).ok() is .Some(port_str) {
+        let port_u64 = (try std.num.parse_u64(port_str)).ok() ?? 0u64
+        if port_u64 > 65535u64 {
+            fail LatticeError.InvalidConfig { message: "invalid port in '$host_port'" }
+        }
+        return std.sys.SocketAddr.localhost(port_u64.to_u16())
+    }
+    match try std.sys.SocketAddr.parse(t) {
+        .Ok(addr) => addr,
+        .Err(_) => fail LatticeError.InvalidConfig {
+            message: "cannot parse socket address '$host_port' (expected IP:port or localhost:port)",
+        },
+    }
+}
+
+/// Raw HTTP/1.1 response with normalized lowercase header keys and wall latency.
+pub struct HttpResponse {
+    pub status_code: u16
+    pub headers: Map<str, str>
+    pub body: str
+    pub wall_ms: f64
+}
+
+pub fn HttpResponse.header(r: HttpResponse, name: str) -> Option<str> {
+    let low = to_ascii_lower(name)
+    if r.headers.get_view_str(low) is .Some(v) {
+        .Some(v.to_owned())
+    } else {
+        .None
+    }
+}
+
+pub fn HttpResponse.is_sse(r: HttpResponse) -> bool {
+    match r.header("content-type") {
+        .Some(ct) => to_ascii_lower(ct).contains("text/event-stream"),
+        .None => false,
+    }
+}
+
+/// Executes a synchronous HTTP/1.1 request (`GET`, `POST`, `PUT`, `DELETE`) over `std.sys.Net`.
+pub fn http_request(
+    method: str,
+    url: str,
+    extra_headers: [(str, str)],
+    body: Option<str>,
+    read_timeout_secs: u64,
+) -> HttpResponse needs { std.sys.Net } fails { LatticeError } {
+    let parsed = parse_http_url(url)?
+    let addr = parse_socket_addr_loose(parsed.host_port)?
+    let t0 = std.perf.now_ns()
+
+    let timeout_opt: Option<std.os.Timespec> = if read_timeout_secs > 0 {
+        .Some(std.os.Timespec { sec: read_timeout_secs.to_i64(), nsec: 0 })
+    } else {
+        .None
+    }
+
+    let fd = match try std.sys.Net.connect(addr, timeout_opt) {
+        .Ok(sock) => sock,
+        .Err(e) => fail LatticeError.ExecutionFailed {
+            tool_id: "http",
+            message: "failed to connect to ${parsed.host_port}: ${e}",
+        },
+    }
+
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    req.push_str(method)
+    req.push_str(" ")
+    req.push_str(parsed.path_and_query)
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(parsed.host_header)
+    req.push_str("\r\nConnection: close\r\n")
+
+    let has_content_type = false
+    for i in 0u64..extra_headers.len() {
+        let (k, v) = extra_headers[i]
+        if eq_ignore_ascii_case(k, "content-type") {
+            has_content_type = true
+        }
+        req.push_str(k)
+        req.push_str(": ")
+        req.push_str(v)
+        req.push_str("\r\n")
+    }
+    if body is .Some(b) {
+        if !has_content_type {
+            req.push_str("Content-Type: application/json\r\n")
+        }
+        req.push_str("Content-Length: ")
+        req.push_u64(b.len())
+        req.push_str("\r\n\r\n")
+        req.push_str(b)
+    } else {
+        req.push_str("\r\n")
+    }
+
+    if (try std.sys.Net.send(fd, req.view_of())) is .Err(e) {
+        let _ = try std.sys.Net.close(move fd)
+        fail LatticeError.ExecutionFailed {
+            tool_id: "http",
+            message: "HTTP write failed: ${e}",
+        }
+    }
+
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let read_err: Option<str> = .None
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut raw, 65536u64) {
+            .Ok(0u64) => break,
+            .Ok(_) => {
+                if raw.len() > 16_777_216u64 {
+                    read_err = .Some("HTTP response exceeded 16 MiB cap")
+                    break
+                }
+                continue
+            },
+            .Err(e) => {
+                read_err = .Some("HTTP read failed: ${e}")
+                break
+            },
+        }
+    }
+    let _ = try std.sys.Net.close(move fd)
+    if read_err is .Some(msg) {
+        fail LatticeError.ExecutionFailed { tool_id: "http", message: move msg }
+    }
+
+    let wall_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    let raw_str = raw.to_str() ?? bytes_to_lossy_ascii(raw.view_of())
+    parse_raw_http_response(raw_str, wall_ms)?
+}
+
+priv fn bytes_to_lossy_ascii(bs: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b < 0x80u8 { out.push_byte(b) } else { out.push_byte('?') }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn parse_raw_http_response(raw_str: str, wall_ms: f64) -> HttpResponse fails { LatticeError } {
+    let .Some(sep_idx) = (try raw_str.find("\r\n\r\n")).ok() else {
+        fail LatticeError.ExecutionFailed {
+            tool_id: "http",
+            message: "malformed HTTP response (missing header separator)",
+        }
+    }
+    let head: str = {
+        let hv: view str = raw_str[0..sep_idx]
+        hv.to_owned()
+    }
+    let body_part: str = {
+        let bv: view str = raw_str[sep_idx + 4..]
+        bv.to_owned()
+    }
+
+    let lines = head.split("\r\n")
+    let status_code: u16 = 0u16
+    if !lines.is_empty() {
+        let parts = split_ascii_ws(lines[0])
+        if parts.len() >= 2 {
+            if (try std.num.parse_u64(parts[1])).ok() is .Some(sc) && sc <= 999u64 {
+                status_code = sc.to_u16()
+            }
+        }
+    }
+
+    let headers: Map<str, str> = Map.new()
+    for li in 1u64..lines.len() {
+        let line = lines[li]
+        if (try line.find(":")).ok() is .Some(cpos) {
+            let k: str = {
+                let kv: view str = line[0..cpos]
+                to_ascii_lower(kv.trim())
+            }
+            let v: str = {
+                let vv: view str = line[cpos + 1..]
+                vv.trim()
+            }
+            headers.insert(move k, move v)
+        }
+    }
+
+    let is_chunked = if headers.get_view_str("transfer-encoding") is .Some(te) {
+        to_ascii_lower(te.to_owned()).contains("chunked")
+    } else {
+        false
+    }
+    let decoded_body = if is_chunked { decode_chunked(body_part) } else { move body_part }
+
+    HttpResponse {
+        status_code,
+        headers: move headers,
+        body: move decoded_body,
+        wall_ms,
+    }
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let bytes: [u8] = s
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        while i < bytes.len() && is_ascii_ws(bytes[i]) { i += 1 }
+        if i >= bytes.len() { break }
+        let start = i
+        while i < bytes.len() && !is_ascii_ws(bytes[i]) { i += 1 }
+        let tok: view str = s[start..i]
+        out.push(tok.to_owned())
+    }
+    out
+}
+
+/// Convenience JSON `POST` helper (`http://{host}{path}`).
+pub fn http_post_json(host: str, path: str, body: str) -> str needs { std.sys.Net } fails { LatticeError } {
+    let clean = (try host.strip_prefix("http://")).ok() ?? host.clone()
+    let trimmed = if clean.ends_with("/") && clean.len() > 1 {
+        let sl: view str = clean[0..clean.len() - 1]
+        sl.to_owned()
+    } else {
+        clean
+    }
+    let url = "http://${trimmed}${path}"
+    let hdrs: Vec<(str, str)> = [("Content-Type", "application/json")]
+    let resp = http_request("POST", url, hdrs.view_of(), .Some(body.clone()), 120u64)?
+    resp.body
+}
+
+/// Extracts all `data:` payload lines from a `text/event-stream` (SSE) response body.
+pub fn extract_sse_data_events(sse_body: str) -> Vec<str> {
+    let events: Vec<str> = []
+    let current: Vec<str> = []
+
+    for raw_line in sse_body.lines() {
+        let line: str = (try raw_line.strip_suffix("\r")).ok() ?? raw_line.clone()
+        if line.is_empty() {
+            if !current.is_empty() {
+                events.push(std.text.join(current, "\n"))
+                current.clear()
+            }
+            continue
+        }
+        if (try line.strip_prefix("data:")).ok() is .Some(rest) {
+            current.push(rest.trim())
+        }
+    }
+    if !current.is_empty() {
+        events.push(std.text.join(current, "\n"))
+    }
+    events
+}
+
+/// RFC 3986 percent-encoding for URL path segments and query values.
+pub fn url_encode(input: str) -> str {
+    let bytes: [u8] = input
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() + 8)
+    let hex_chars: [u8] = "0123456789ABCDEF"
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_chars[((b >> 4u8) & 0x0fu8).to_u64()])
+            out.push_byte(hex_chars[(b & 0x0fu8).to_u64()])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn decode_chunked(input: str) -> str {
+    let out: str = ""
+    let pos: u64 = 0
+    let n = input.len()
+    while pos < n {
+        let .Some(crlf) = (try input.find_from("\r\n", pos)).ok() else { break }
+        let size_line: str = {
+            let sl: view str = input[pos..crlf]
+            sl.to_owned()
+        }
+        let hex_part: str = match (try size_line.find(";")).ok() {
+            .Some(semi) => {
+                let sv: view str = size_line[0..semi]
+                sv.trim()
+            },
+            .None => size_line.trim(),
+        }
+        let size = parse_hex_u64(hex_part)
+        if size == 0 { break }
+        let data_start = crlf + 2
+        if data_start + size > n {
+            let tail: view str = input[data_start..n]
+            out.push(tail)
+            break
+        }
+        let chunk: view str = input[data_start..data_start + size]
+        out.push(chunk)
+        pos = data_start + size
+        if pos + 2 <= n {
+            let next2: view str = input[pos..pos + 2]
+            if next2 == "\r\n" { pos += 2 }
+        }
+    }
+    out
+}
+
+priv fn parse_hex_u64(s: str) -> u64 {
+    let bytes: [u8] = s
+    let val: u64 = 0
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u64()
+        } else {
+            break
+        }
+        val = val * 16u64 + d
+    }
+    val
+}
+
+/// Calls a local Ollama `/api/embed` endpoint and returns an L2-normalized embedding vector.
+pub fn ollama_embed(
+    host: str,
+    model: str,
+    text: str,
+) -> Vec<f64> needs { std.sys.Net } fails { LatticeError } {
+    let payload_map: Map<str, JsonValue> = Map.new()
+    payload_map.insert("model", JsonValue.Str(model.clone()))
+    payload_map.insert("input", JsonValue.Str(text.clone()))
+    let body = JsonValue.Object(move payload_map).to_canonical_json()
+    let resp_body = http_post_json(host, "/api/embed", body)?
+    let parsed = parse_json(resp_body.trim())?
+    let .Some(root) = parsed.as_object_view() else {
+        fail LatticeError.ExecutionFailed { tool_id: "ollama_embed", message: "expected JSON object" }
+    }
+    let vec_out: Vec<f64> = []
+    if root.get_view_str("embeddings") is .Some(ev) && ev.as_array_view() is .Some(rows) && !rows.is_empty() {
+        if rows[0].as_array_view() is .Some(nums) {
+            for x in nums {
+                if x.as_f64() is .Some(f) { vec_out.push(f) }
+            }
+        }
+    } else if root.get_view_str("embedding") is .Some(ev) && ev.as_array_view() is .Some(nums) {
+        for x in nums {
+            if x.as_f64() is .Some(f) { vec_out.push(f) }
+        }
+    }
+    if vec_out.is_empty() {
+        fail LatticeError.ExecutionFailed { tool_id: "ollama_embed", message: "empty embedding vector from Ollama" }
+    }
+    l2_normalize(mut vec_out)
+    vec_out
+}
+
+/// Flushes all pending OTLP spans via HTTP POST to the configured or overridden endpoint.
+pub fn flush_otlp_http(
+    mut collector: OtlpTraceCollector,
+    override_url: Option<str>,
+) -> u64 needs { std.sys.Net } fails { LatticeError } {
+    let target_opt: Option<str> = match override_url {
+        .Some(u) => .Some(u.clone()),
+        .None => collector.endpoint_url.clone(),
+    }
+    let .Some(url) = target_opt else {
+        fail LatticeError.InvalidConfig { message: "no OTLP endpoint configured" }
+    }
+    let count = collector.buffered_len()
+    if count == 0 { return 0 }
+    let payload = collector.to_otlp_json().to_canonical_json()
+    let hdrs: Vec<(str, str)> = [("Content-Type", "application/json")]
+    let resp = http_request("POST", url, hdrs.view_of(), .Some(move payload), 15u64)?
+    if resp.status_code >= 400u16 {
+        fail LatticeError.ExecutionFailed {
+            tool_id: "otlp",
+            message: "OTLP export HTTP ${resp.status_code}: ${resp.body.trim()}",
+        }
+    }
+    collector.mark_flushed(count)
+    count
+}
+
+test "http_client parses URLs encodes queries decodes chunks and extracts SSE frames" {
+    let u = parse_http_url("http://127.0.0.1:8080/api/v1/weather?city=Tokyo")?
+    assert u.host_port == "127.0.0.1:8080"
+    assert u.path_and_query == "/api/v1/weather?city=Tokyo"
+    assert url_encode("New York/East") == "New%20York%2FEast"
+
+    let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n"
+    let frames = extract_sse_data_events(sse)
+    assert frames.len() == 1
+    assert frames[0].contains("\"jsonrpc\":\"2.0\"")
+
+    let chunked = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    assert decode_chunked(chunked) == "hello world"
+
+    let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nD\r\n{\"status\":1}\n\r\n0\r\n\r\n"
+    let resp = parse_raw_http_response(raw, 1.5)?
+    assert resp.status_code == 200u16
+    assert resp.body.contains("\"status\":1")
+}

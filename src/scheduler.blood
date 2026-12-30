@@ -1,0 +1,307 @@
+namespace bloodytools
+
+// Layer 6c: Lock-Partitioned Concurrency Scheduler.
+// - Contiguous concurrency-safe read-only calls run in bounded parallel chunks via `std.tasks.par_map`
+//   (multi-threaded under `PoolTasks`, automatically inline on `wasm32`).
+// - Mutating calls execute strictly serially in deterministic order.
+// - Optional Pi-style `strict_batch_escalation` runs whole batch serially if any call mutates.
+
+pub struct ToolCallRequest {
+    pub call_id: str
+    pub tool_id: str
+    pub args: Map<str, JsonValue>
+}
+
+pub struct ToolCallOutcome {
+    pub call_id: str
+    pub tool_id: str
+    pub result: Result<JsonValue, LatticeError>
+    pub elapsed_ns: u64
+    pub executed_in_parallel_batch: bool
+}
+
+pub struct BatchReport {
+    pub outcomes: Vec<ToolCallOutcome>
+    pub wall_clock_ns: u64
+    pub sum_individual_ns: u64
+    pub parallel_batches: u64
+    pub serial_steps: u64
+}
+
+pub fn BatchReport.speedup(r: BatchReport) -> f64 {
+    if r.wall_clock_ns == 0 {
+        1.0
+    } else {
+        r.sum_individual_ns.to_f64() / r.wall_clock_ns.to_f64()
+    }
+}
+
+@derive(Copy)
+pub struct SchedulerConfig {
+    pub max_parallelism: u64
+    pub strict_batch_escalation: bool
+}
+
+pub fn SchedulerConfig.default_config() -> SchedulerConfig {
+    SchedulerConfig {
+        max_parallelism: 4,
+        strict_batch_escalation: false,
+    }
+}
+
+@derive(Copy)
+pub struct ToolScheduler {
+    pub config: SchedulerConfig
+}
+
+pub fn ToolScheduler.default_scheduler() -> ToolScheduler {
+    ToolScheduler { config: SchedulerConfig.default_config() }
+}
+
+pub fn ToolScheduler.new(config: SchedulerConfig) -> ToolScheduler {
+    ToolScheduler { config }
+}
+
+/// Deterministic lock-partitioned execution (zero `needs`, works in pure tests & WASM).
+pub fn ToolScheduler.execute_batch(
+    sched: ToolScheduler,
+    calls: [ToolCallRequest],
+    descriptors: Map<str, ToolDescriptor>,
+    handler: ToolCallRequest -> Result<JsonValue, LatticeError>,
+) -> BatchReport {
+    let start_ns = std.perf.now_ns()
+    let outcomes: Vec<ToolCallOutcome> = Vec.with_capacity(calls.len())
+    let parallel_batches: u64 = 0
+    let serial_steps: u64 = 0
+
+    let all_safe = true
+    for i in 0u64..calls.len() {
+        let safe = if descriptors.get_view_str(calls[i].tool_id) is .Some(d) {
+            d.annotations.concurrency_safe
+        } else {
+            false
+        }
+        if !safe {
+            all_safe = false
+            break
+        }
+    }
+
+    if sched.config.strict_batch_escalation && !all_safe {
+        for i in 0u64..calls.len() {
+            outcomes.push(run_one_call(calls[i], false, handler))
+            serial_steps += 1
+        }
+        return finish_report(move outcomes, start_ns, parallel_batches, serial_steps)
+    }
+
+    let i: u64 = 0
+    while i < calls.len() {
+        let is_safe = if descriptors.get_view_str(calls[i].tool_id) is .Some(d) {
+            d.annotations.concurrency_safe
+        } else {
+            false
+        }
+        if !is_safe {
+            outcomes.push(run_one_call(calls[i], false, handler))
+            serial_steps += 1
+            i += 1
+            continue
+        }
+        let batch_start = i
+        while i < calls.len() {
+            let ns = if descriptors.get_view_str(calls[i].tool_id) is .Some(d) {
+                d.annotations.concurrency_safe
+            } else {
+                false
+            }
+            if !ns { break }
+            i += 1
+        }
+        let count = i - batch_start
+        if count == 1 || sched.config.max_parallelism <= 1 {
+            outcomes.push(run_one_call(calls[batch_start], false, handler))
+            serial_steps += 1
+        } else {
+            parallel_batches += 1
+            for k in batch_start..i {
+                outcomes.push(run_one_call(calls[k], true, handler))
+            }
+        }
+    }
+    finish_report(move outcomes, start_ns, parallel_batches, serial_steps)
+}
+
+/// Shareable algebraic effect service for thread-safe parallel tool execution.
+/// Replaces Rust's `Arc<dyn Fn(&ToolCallRequest) -> Result<JsonValue> + Send + Sync>`
+/// with zero heap indirection and compiler-verified thread safety!
+pub shareable service ToolDispatcher {
+    fn dispatch(req: ToolCallRequest) -> Result<JsonValue, LatticeError> from {};
+}
+
+/// Real multi-threaded lock-partitioned execution using `std.tasks.par_map` for
+/// contiguous concurrency-safe read chunks, serializing mutating calls exclusively.
+pub fn ToolScheduler.execute_batch_parallel(
+    sched: ToolScheduler,
+    calls: [ToolCallRequest],
+    descriptors: Map<str, ToolDescriptor>,
+) -> BatchReport needs { std.tasks.Tasks, ToolDispatcher } {
+    let start_ns = std.perf.now_ns()
+    let outcomes: Vec<ToolCallOutcome> = Vec.with_capacity(calls.len())
+    let parallel_batches: u64 = 0
+    let serial_steps: u64 = 0
+
+    let all_safe = true
+    for i in 0u64..calls.len() {
+        let safe = if descriptors.get_view_str(calls[i].tool_id) is .Some(d) {
+            d.annotations.concurrency_safe
+        } else {
+            false
+        }
+        if !safe {
+            all_safe = false
+            break
+        }
+    }
+
+    if sched.config.strict_batch_escalation && !all_safe {
+        for i in 0u64..calls.len() {
+            outcomes.push(run_one_service(calls[i], false))
+            serial_steps += 1
+        }
+        return finish_report(move outcomes, start_ns, parallel_batches, serial_steps)
+    }
+
+    let i: u64 = 0
+    while i < calls.len() {
+        let is_safe = if descriptors.get_view_str(calls[i].tool_id) is .Some(d) {
+            d.annotations.concurrency_safe
+        } else {
+            false
+        }
+        if !is_safe {
+            outcomes.push(run_one_service(calls[i], false))
+            serial_steps += 1
+            i += 1
+            continue
+        }
+        let batch_start = i
+        while i < calls.len() {
+            let ns = if descriptors.get_view_str(calls[i].tool_id) is .Some(d) {
+                d.annotations.concurrency_safe
+            } else {
+                false
+            }
+            if !ns { break }
+            i += 1
+        }
+        let count = i - batch_start
+        if count == 1 || sched.config.max_parallelism <= 1 {
+            outcomes.push(run_one_service(calls[batch_start], false))
+            serial_steps += 1
+        } else {
+            parallel_batches += 1
+            let max_p = if sched.config.max_parallelism > 0 { sched.config.max_parallelism } else { 1 }
+            let pos = batch_start
+            while pos < i {
+                let end = std.num.min(pos + max_p, i)
+                let chunk: Vec<ToolCallRequest> = Vec.with_capacity(end - pos)
+                for k in pos..end { chunk.push(calls[k].clone()) }
+                let chunk_out: Vec<ToolCallOutcome> = std.tasks.par_map(chunk.view_of()) { req =>
+                    run_one_service(req, true)
+                }
+                Vec.append_move(mut outcomes, move chunk_out)
+                pos = end
+            }
+        }
+    }
+    finish_report(move outcomes, start_ns, parallel_batches, serial_steps)
+}
+
+priv fn run_one_call(
+    req: ToolCallRequest,
+    in_parallel: bool,
+    handler: ToolCallRequest -> Result<JsonValue, LatticeError>,
+) -> ToolCallOutcome {
+    let t0 = std.perf.now_ns()
+    let res = handler(req)
+    let dt = std.perf.now_ns() - t0
+    ToolCallOutcome {
+        call_id: req.call_id.clone(),
+        tool_id: req.tool_id.clone(),
+        result: move res,
+        elapsed_ns: dt,
+        executed_in_parallel_batch: in_parallel,
+    }
+}
+
+priv fn run_one_service(
+    req: ToolCallRequest,
+    in_parallel: bool,
+) -> ToolCallOutcome needs { ToolDispatcher } {
+    let t0 = std.perf.now_ns()
+    let res = ToolDispatcher.dispatch(req)
+    let dt = std.perf.now_ns() - t0
+    ToolCallOutcome {
+        call_id: req.call_id.clone(),
+        tool_id: req.tool_id.clone(),
+        result: move res,
+        elapsed_ns: dt,
+        executed_in_parallel_batch: in_parallel,
+    }
+}
+
+priv fn finish_report(
+    move outcomes: Vec<ToolCallOutcome>,
+    start_ns: u64,
+    parallel_batches: u64,
+    serial_steps: u64,
+) -> BatchReport {
+    let wall = std.perf.now_ns() - start_ns
+    let sum_ns: u64 = 0
+    for o in outcomes { sum_ns += o.elapsed_ns }
+    BatchReport {
+        outcomes,
+        wall_clock_ns: wall,
+        sum_individual_ns: sum_ns,
+        parallel_batches,
+        serial_steps,
+    }
+}
+
+priv layer MockSchedDispatcher : ToolDispatcher {
+    fn dispatch(req: ToolCallRequest) -> Result<JsonValue, LatticeError> {
+        // Small deterministic compute spin to measure real thread parallelism
+        let acc: u64 = 0
+        for k in 0u64..200_000u64 {
+            acc = acc.wrapping_add(k ^ 0x5au64)
+        }
+        let _ = acc.black_box()
+        .Ok(JsonValue.Str(req.call_id.clone()))
+    }
+}
+
+test "scheduler partitions parallel reads and serializes exclusive writes" {
+    let descs: Map<str, ToolDescriptor> = Map.new()
+    descs.insert("fs.read", ToolDescriptor.new("fs", "read", "1.0.0", "Read", [], "Str", ToolAnnotations.read_only_local(), ToolSource.Native))
+    descs.insert("fs.edit", ToolDescriptor.new("fs", "edit", "1.0.0", "Edit", [], "Ok", ToolAnnotations.mutating_local(), ToolSource.Native))
+
+    let calls: Vec<ToolCallRequest> = [
+        ToolCallRequest { call_id: "c1", tool_id: "fs.read", args: Map.new() },
+        ToolCallRequest { call_id: "c2", tool_id: "fs.read", args: Map.new() },
+        ToolCallRequest { call_id: "c3", tool_id: "fs.read", args: Map.new() },
+        ToolCallRequest { call_id: "c4", tool_id: "fs.edit", args: Map.new() },
+    ]
+
+    let sched = ToolScheduler.default_scheduler()
+    provide { std.tasks.PoolTasks, MockSchedDispatcher } {
+        let rep = sched.execute_batch_parallel(calls.view_of(), descs)
+        assert rep.outcomes.len() == 4
+        assert rep.parallel_batches == 1
+        assert rep.serial_steps == 1
+        assert rep.outcomes[0].executed_in_parallel_batch
+        assert !rep.outcomes[3].executed_in_parallel_batch
+        assert rep.outcomes[0].call_id == "c1"
+        assert rep.outcomes[3].call_id == "c4"
+    }
+}
