@@ -1,359 +1,316 @@
 <a id="readme-top"></a>
 
-<!-- PROJECT SHIELDS -->
-[![Contributors][contributors-shield]][contributors-url]
-[![Forks][forks-shield]][forks-url]
-[![Stargazers][stars-shield]][stars-url]
-[![Issues][issues-shield]][issues-url]
-[![MIT License][license-shield]][license-url]
-[![Blood 0.0.24][blood-shield]][blood-url]
-
-<!-- PROJECT LOGO -->
-<br />
 <div align="center">
-  <a href="https://github.com/aswin402/bloodytools">
-    <img src="assets/logo.png" alt="bloodytools Logo" width="220" height="220">
-  </a>
 
-  <h3 align="center">bloodytools</h3>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/hero-dark.jpg">
+  <source media="(prefers-color-scheme: light)" srcset="./assets/hero-light.jpg">
+  <img alt="bloodytools — Zero-Dependency Native Blood Mathematical AI Agent Tool-Lattice Engine" src="./assets/hero-dark.jpg" width="100%">
+</picture>
 
-  <p align="center">
-    Zero-dependency native <strong>Blood</strong> mathematical AI agent tool-lattice engine, zero-trust security kernel, progressive skill disclosure system, and standalone MCP 2025-03-26 + UTCP gateway daemon.
-    <br />
-    <a href="https://github.com/aswin402/bloodytools/blob/main/CHANGELOG.md"><strong>Explore the changelog »</strong></a>
-    <br />
-    <br />
-    <a href="#usage">View Demo</a>
-    &middot;
-    <a href="https://github.com/aswin402/bloodytools/issues/new?labels=bug">Report Bug</a>
-    &middot;
-    <a href="https://github.com/aswin402/bloodytools/issues/new?labels=enhancement">Request Feature</a>
-  </p>
+<br /><br />
+
+[![Release][release-shield]][release-url]
+[![Tests][tests-shield]][quickstart-url]
+[![Blood][blood-shield]][blood-url]
+[![Latency][latency-shield]][benchmarks-url]
+[![License][license-shield]][license-url]
+
 </div>
 
-<!-- TABLE OF CONTENTS -->
+---
+
+### Sub-millisecond tool routing, formal precondition gating, and zero-trust execution for AI agents — in zero-dependency native Blood.
+
+> *Dumping 500 MCP schemas burns 112,587 tokens per turn and crashes 1.2B SLMs at 50% completion; flat top-K retrieval breaks prompt KV caches and misses multi-hop prerequisites.*
+
+**bloodytools** is a zero-dependency native **Blood** (`v0.0.24`) rebuild and evolution of [tool-lattice](https://github.com/aswin402/tool-lattice). From 34 pure-Blood modules (`std`-only), it ships a **2.4 MB** native CLI & concurrent MCP `2025-03-26` gateway daemon, an **847 KB** stateful C11 shared library (`libbloodytools.so` + [`include/bloodytools.h`](include/bloodytools.h)), and a **207.3 KB** gzipped (**0-import**) freestanding WebAssembly edge engine (`bloodytools.wasm`).
+
+---
+
+## Highlights
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>212 us Planning at 2,500 Tools (99.97% Token Savings)</h3>
+      <p>Contiguous AVX2/SIMD128 <code>f32x8</code> embedding slabs, O(N) fixed-capacity top-K selection, and dense integer-slot Goldilocks submodular optimization compress 582,237 DumpAll tokens down to <strong>158 tokens/turn</strong> at <strong>212 us P50</strong> (6.79x faster than the Rust baseline) with 100.0% recall, 100.0% precision, and 0.0% trap leakage.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>100% Live 1.2B SLM Completion &amp; 18.6x Faster Inference</h3>
+      <p>Bounded Horn-clause backward chaining with dynamic Ready-Frontier projection (<code>F*(S*, W)</code>) and Plane-0 SHA-256 KV-cache pinning take a live 1.2B Q4_K_M LFM2.5 SLM from 50.0% completion / 26.5s latency (<code>ManyTools-40</code>) to <strong>100.0% completion / 1.43s latency</strong> across 500 enterprise tools.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Zero-Trust Security Kernel &amp; Compile-Time Linear Safety</h3>
+      <p>Blocks <strong>10/10 adversarial attacks</strong> (0/60 false positives): 3-stage <code>MCP-Guard</code>, <code>ETDI</code> SHA-256 rug-pull pinning, product-lattice IFC (<code>$ref_N</code>), frozen monotonic <code>MiniScope</code> policies, OS-CSPRNG <code>std.SecureMap</code> HTTP headers, and Blood-native <code>linear struct OneShotApproval</code> single-use tokens.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>Concurrent Gateway, Atomic Ledger &amp; 0-Import Edge WASM</h3>
+      <p>Bounded <code>PoolTasks</code> HTTP workers with active background Markov speculative prefetching, crash-safe <code>Fs.write_atomic</code> persistence (<code>--data-dir</code>) with tamper-checked SHA-256 audit chains, interactive ANSI <code>tui</code> inspector, and generation-tagged C11/WASM ABI v2 handles (double-free/UAF safely returns <code>-6</code>).</p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Quick Start
+
+### Human Quick Start (30 Seconds)
+
+```sh
+git clone https://github.com/aswin402/bloodytools.git && cd bloodytools
+blood load . && blood test
+blood build --opt 3 --lto full -o bloodytools
+./bloodytools all
+```
+
+Launch the interactive ANSI working-set inspector or concurrent MCP `2025-03-26` + REST router with crash-safe persistence:
+
+```sh
+# Interactive working-set & Ready-Frontier inspector (500-tool catalog)
+./bloodytools tui 500
+
+# Concurrent MCP 2025-03-26 + 18-route REST daemon with atomic state & audit persistence
+./bloodytools serve --bind 127.0.0.1:8787 --catalog 500 --data-dir ./.bloodytools_data
+```
+
+> [!TIP]
+> Requires the **Blood `v0.0.24`+** toolchain (`blood --version`) and **Clang 16+**. Run `just --list` for preconfigured release, benchmark, C11 `cdylib`, and `wasm32` recipes.
+
+### For AI Coding Agents & LLMs
+
+> [!NOTE]
+> **Agent Entrypoint:** Read [`package.blood`](package.blood), [`justfile`](justfile), and [`include/bloodytools.h`](include/bloodytools.h) before editing. Inner dev loop: `blood test`; final release gate: `blood check && blood lint && blood build --opt 3 --lto full -o bloodytools`.
+
+**One-Line Setup Prompt** *(paste into Claude Code, Antigravity, or Cursor)*:
+
+```text
+Clone https://github.com/aswin402/bloodytools, run `blood load . && blood test && blood check`, build with `just release`, and inspect a 500-tool working set with `./bloodytools tui 500 --once "Refund customer order ORD-4821 for 2500 cents" --no-color`.
+```
+
+**Connect as an MCP `2025-03-26` Bridge (4 KV-Stable Meta-Tools):**
+
+```json
+{
+  "mcpServers": {
+    "bloodytools-router": {
+      "url": "http://127.0.0.1:8787/mcp"
+    },
+    "bloodytools-workspace": {
+      "command": "./bloodytools",
+      "args": ["mcp-serve-stdio", "/path/to/workspace"]
+    }
+  }
+}
+```
+
+---
+
+## Visual Benchmark Breakdown
+
+Measured on native Blood `0.0.24` (`blood build --opt 3 --lto full` / `blood bench`) and live local Ollama (`mivi-lfm25-instruct-exact-bench:latest`, 1.2B LFM2.5 Q4_K_M, 500-tool catalog).
+
+### 2,500-Tool Planning Latency (P50, Lower is Better)
+
+```text
+bloodytools v0.0.3 (Blood)  ██████                                    212 us (P99: 491 us)
+bloodytools v0.0.2 (Blood)  ██████████████                            513 us (P99: 1,853 us)
+tool-lattice v0.0.8 (Rust)  ████████████████████████████████████████  1,440 us
+bloodytools v0.0.1 (Blood)  █████████████████████████████████████████ 1,629 us
+```
+
+### Live 1.2B SLM End-to-End Latency & Accuracy (500 Tools, 8 Stateful Tasks)
+
+```text
+ToolLattice-Native (100% done)  ██                                      1,427 ms  (368 tok)
+ToolLattice-TSCG   (87.5% done) ██████                                  3,820 ms  (439 tok)
+Minimal-3          (12.5% done) ████████████████                       10,458 ms  (1,010 tok)
+NaiveTopK-10 BM25  (87.5% done) ██████████████████████████             17,307 ms  (2,226 tok)
+ManyTools-40       (50.0% done) ██████████████████████████████████████ 26,486 ms  (7,889 tok, 1 crash)
+```
+
+### Live 1.2B SLM Head-to-Head Summary (`mivi-lfm25-instruct-exact-bench:latest`, 500 Tools)
+
+| Regime | Done% | Turn-1% | Trap% | Avg Prompt Tok | Avg Wall Latency | Canon Saves | Crashes |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1. `ManyTools-40` (Too Many) | 50.0% | 37.5% | 0.0% | 7,889 | 26,486 ms | 0 | 1 |
+| 2. `Minimal-3` (Too Low) | 12.5% | 12.5% | 12.5% | 1,010 | 10,458 ms | 0 | 0 |
+| 3. `NaiveTopK-10` (BM25) | 87.5% | 62.5% | 0.0% | 2,226 | 17,307 ms | 0 | 0 |
+| **4. `ToolLattice-Native`** | **100.0%** | **100.0%** | **0.0%** | **368** | **1,427 ms** | **4** | **0** |
+| **5. `ToolLattice-TSCG`** | **87.5%** | **87.5%** | **0.0%** | **439** | **3,820 ms** | **3** | **0** |
+
+### Multi-Scale Stress Sweep (`60 -> 2,500` Tools) & Native `blood bench` (`-O3`)
+
+| Catalog Size | Index Build | P50 Select | P99 Select | Avg `\|S\|` | DumpAll Tok | Lattice Tok | Saved |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 60 | 0.85 ms | **109 us** | 223 us | 2.33 | 10,208 | 159 | 98.44% |
+| 200 | 2.31 ms | **128 us** | 226 us | 2.33 | 42,541 | 159 | 99.63% |
+| 500 | 5.54 ms | **129 us** | 274 us | 2.33 | 112,587 | 159 | 99.86% |
+| **2,500** | **29.39 ms** | **212 us** | **491 us** | **2.33** | **582,237** | **158** | **99.97%** |
+
+* **500-Tool Ablation (`ToolLattice-Full`):** **185 us** avg latency (vs Rust `1,604 us` — **8.67x faster**), **100.0%** Recall / Precision / F1 / Prereq / KV-cache, **0.0%** Trap, **100/100/100%** 4K/8K/128K Survival.
+* **500-Tool Paraphrase Suite (`eval-embedders`):** `SemanticConcept (256-D)` achieves **93.33% F1** (`92.50%` Recall, `95.00%` Precision, `0.00%` Trap) at **601.64 us** p50 (vs `74.17%` F1 for `SubwordHash 128-D`).
+* **Native Microbenchmarks (`blood bench`):** `bench_plan_turn_500` **103.3 us** median (`5.5 MiB` RSS) · `bench_index_build_500` **5.35 ms** · `bench_mcp_guard_scan` **833.4 ns** · `bench_sha256_etdi` **715.8 ns**.
+* **Security & Parallelism:** **10/10** adversarial attacks blocked (**100.0% ASR reduction**, `0/60` benign FP) · **1.70x** multi-core read batch speedup.
+
+---
+
+## Why It's Fast: Execution Pipeline
+
+```mermaid
+flowchart LR
+    Q["User Query + WorldState"] --> I["Hybrid BM25+ & SIMD f32x8 Slab"]
+    I --> L["Lazy Horn-Clause Logic Lattice"]
+    L --> G["Dense Integer-Slot Goldilocks Optimizer"]
+    G --> W["Ready-Frontier F*(S*, W) + TSCG Wire"]
+    W --> S["MCP-Guard + IFC + Linear Approval Kernel"]
+    S --> P[("Atomic Ledger & Markov Prefetch Cache")]
+```
+
+| Stage | Complexity | Strategy |
+| :--- | :---: | :--- |
+| Inverted BM25+ & SIMD `f32x8` Slab | `O(N)` | Contiguous `Vec<f32>` dual-FMA AVX2/SIMD128 scoring with fixed-capacity top-K cutoff (zero full sort, early anti-pattern skip) |
+| Lazy Horn-Clause Logic Lattice | `O(M * d)` | Evaluates strictly over top-`M` funnel (`M <= 28`) using precomputed `effect_providers` slot tables (`depth <= 3`) |
+| Dense Integer-Slot Goldilocks | `O(K * P^2)` | Flat `sim_matrix`, `clause_scores`, `aspect_scores`, zero-allocation log-sum-exp Shannon entropy, zero inner-loop map/string allocations |
+| Zero-Trust Execution & Persistence | `O(1)` | Cached `approved_cache`, OS-keyed `SecureMap` headers, `write_epoch` prefetch invalidation, `Fs.write_atomic` + SHA-256 audit chain |
+
+---
+
+## Configuration & Secrets Contract
+
+> [!CAUTION]
+> Never commit real API keys, bearer tokens, or `.env` files to version control. Always freeze `PolicyEngine` rules in `tool-lattice.json` (`"freeze_policy": true`) before exposing `bloodytools serve` beyond localhost, and verify `--data-dir` audit chains on startup.
+
+| Option / Variable | Type | Default | Sensitive | Validation / Notes |
+| :--- | :---: | :--- | :---: | :--- |
+| `BLOOD_CC` | `path` | system `clang` | No | Clang 16+ C compiler used by `blood build` |
+| `BLOOD_DB` | `path` | user cache | No | Optional Blood store directory override |
+| `--bind HOST:PORT` | `str` | `127.0.0.1:8787` | No | Loopback or explicit interface address for `bloodytools serve` |
+| `--data-dir DIR` | `path` | none (memory) | Yes | Enables crash-safe `Fs.write_atomic` ledger (`state.json`, `approvals.json`, tamper-checked `audit.jsonl`) |
+| `--config FILE` | `path` | none | Yes | Declarative `tool-lattice.json` federation manifest (MCP stdio/HTTP, UTCP, `skills_dirs`, frozen `policy_rules`) |
+| `--audit-log FILE` | `path` | none | Yes | Optional standalone tamper-evident SHA-256 JSONL audit sink |
+| `otlp_endpoint` (config) | `url` | none | Yes | Optional HTTP OTLP/JSON trace export destination |
+
+---
+
+## Deep-Dive Accordion
+
 <details>
-  <summary>Table of Contents</summary>
-  <ol>
-    <li>
-      <a href="#about-the-project">About The Project</a>
-      <ul>
-        <li><a href="#why-native-blood">Why Native Blood?</a></li>
-        <li><a href="#architecture">Architecture</a></li>
-        <li><a href="#measured-benchmarks">Measured Benchmarks</a></li>
-        <li><a href="#built-with">Built With</a></li>
-      </ul>
-    </li>
-    <li>
-      <a href="#getting-started">Getting Started</a>
-      <ul>
-        <li><a href="#prerequisites">Prerequisites</a></li>
-        <li><a href="#installation">Installation</a></li>
-      </ul>
-    </li>
-    <li>
-      <a href="#usage">Usage</a>
-      <ul>
-        <li><a href="#cli--benchmarks">CLI & Benchmarks</a></li>
-        <li><a href="#standalone-mcp--http-router">Standalone MCP + HTTP Router</a></li>
-        <li><a href="#c11-shared-library--webassembly">C11 Shared Library & WebAssembly</a></li>
-      </ul>
-    </li>
-    <li><a href="#roadmap">Roadmap</a></li>
-    <li><a href="#contributing">Contributing</a></li>
-    <li><a href="#license">License</a></li>
-    <li><a href="#contact">Contact</a></li>
-    <li><a href="#acknowledgments">Acknowledgments</a></li>
-  </ol>
+<summary><strong>CLI Commands &amp; Live Evaluation Workflows</strong></summary>
+<br />
+
+| Command | Purpose |
+| :--- | :--- |
+| `./bloodytools all` | Run 500-tool progressive ablation, `60 -> 2,500` scale sweep, and 10-attack security benchmark |
+| `./bloodytools tui [N] [--once QUERY] [--no-color]` | Interactive ANSI terminal working-set & Ready-Frontier inspector (`:world`, `:budget`, `:embedder`) |
+| `./bloodytools serve [--bind] [--catalog] [--data-dir] [--config]` | Start concurrent `PoolTasks` MCP `2025-03-26` + 18-route REST router with background Markov prefetch |
+| `./bloodytools eval-all` | Run all 11 reproducible offline & TCP loopback subsystem evaluation suites |
+| `./bloodytools eval-live [MODEL] [HOST] [all\|lattice]` | Run live Ollama SLM head-to-head benchmark across 5 regimes on 500 tools |
+| `./bloodytools eval-workspace [MODEL] [HOST]` | Live Ollama SLM + real OS filesystem + MCPTox quarantine + frozen `.env` policy verification |
+| `./bloodytools eval-live-paraphrase [MODEL] [HOST]` | Live Ollama SLM 6-task zero-lexical-overlap human paraphrase evaluation |
+| `./bloodytools mcp-serve-stdio <WS> [--rug-pull-after=N]` | Built-in local MCP `stdio` workspace server with optional rug-pull drift simulation |
+| `blood bench` | Run native statistical microbenchmarks (`-O3`) with median, p95, and peak RSS |
+
 </details>
 
-<!-- ABOUT THE PROJECT -->
-## About The Project
-
-Modern AI agents break down when connected to hundreds or thousands of MCP and UTCP tools: dumping raw schemas floods context windows (112,000+ tokens for 500 tools), flat top-K retrieval misses multi-hop prerequisites and leaks confusable traps, dynamic schema mutation destroys prompt KV caches, and untrusted manifests open the door to tool poisoning, silent rug-pulls, and secret exfiltration.
-
-**bloodytools** is a complete, zero-external-dependency native **Blood** (`v0.0.24`) rebuild of [tool-lattice](https://github.com/aswin402/tool-lattice) engineered for deterministic sub-millisecond performance, compile-time resource safety, and multi-target portability:
-
-* **99.86% Token Reduction at 500 Tools (99.97% at 2,500 Tools):** Compresses 112,587 DumpAll schema tokens down to **159 tokens/turn** while maintaining **100.0% recall, 100.0% precision, 100.0% F1, and 0.0% trap leakage**.
-* **100.0% KV-Cache Prefix Stability:** Two-Plane Wire Commitment pins Plane 0 with SHA-256 and advertises only 4 stable bridge meta-tools (`lattice.plan`, `lattice.call`, `lattice.exec`, `lattice.state`) over MCP `2025-03-26`.
-* **Zero-Trust Security Kernel (10/10 Attacks Blocked, 0/60 False Positives):** 3-stage `MCP-Guard` poisoning/shadowing scanner, `ETDI` SHA-256 manifest rug-pull pinning, `(Confidentiality, Integrity)` product-lattice Information Flow Control, monotonic `MiniScope` policies, and hash-chained audit logs.
-* **Three Ship-Ready Targets from One Codebase (`--lto full`):**
-  * **2.3 MB** native CLI & concurrent MCP/HTTP router daemon (`bloodytools`)
-  * **871 KB** stateful C11 shared library + auto-generated header (`libbloodytools.so` + [`include/bloodytools.h`](include/bloodytools.h))
-  * **525.4 KB** raw (**211.6 KB** gzipped) freestanding WebAssembly module (`bloodytools.wasm`, `wasm32-unknown-unknown`, **0 imports**)
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-### Why Native Blood?
-
-Rebuilding in native Blood unlocks structural safety and runtime guarantees directly in the type system:
-
-1. **Compile-Time Single-Use Approvals (`linear struct OneShotApproval`):** In [`src/approval.blood`](src/approval.blood), Blood's linear type checker statically prevents cloning, replaying, or dropping a human-in-the-loop approval token without consuming or cancelling it.
-2. **Leak-Free Subprocess & Socket Lifecycles:** `McpStdioClient` ([`src/mcp.blood`](src/mcp.blood)), `FederatedHub` ([`src/federation.blood`](src/federation.blood)), and the concurrent `PoolTasks` TCP router ([`src/server.blood`](src/server.blood)) linearly own OS pipes, sockets, and channels (`Channel.close_drain` + `Vec.drain_with`), guaranteeing zero zombie servers or leaked FDs on every exit path.
-3. **SIMD `f32x8` Contiguous Slabs & Zero-Rebuild Planning:** [`src/index.blood`](src/index.blood), [`src/logic.blood`](src/logic.blood), and [`src/goldilocks.blood`](src/goldilocks.blood) score flat `f32` embedding slabs via dual-FMA `std.simd.f32x8` lanes with precomputed Horn effect-provider tables and zero-string-clone ranking — reaching **513 µs P50 at 2,500 tools** (**2.81× faster** than the original Rust implementation).
-4. **Generation-Tagged, Zero-`unsafe` C11 & Freestanding WASM Handles:** [`src/abi_exports.blood`](src/abi_exports.blood) stores stateful engines inside Blood's cross-thread, type-checked `std.hot` handle table — double-free and use-after-free cleanly return `-6` with zero UB, while `blood build --emit cdylib` generates [`include/bloodytools.h`](include/bloodytools.h) and a **0-import** `bloodytools.wasm` directly.
-5. **HashDoS-Hardened HTTP Headers & Algebraic Effect Parallelism:** Untrusted HTTP headers use OS-CSPRNG-keyed `std.SecureMap` (SipHash-1-3), and [`src/scheduler.blood`](src/scheduler.blood) dispatches read batches across cores via a zero-indirection `shareable service ToolDispatcher` on `std.tasks.par_map`.
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-### Architecture
-
-32 zero-dependency modules (`std` only) organized in 6 cohesive layers:
-
-| Layer | Modules | Responsibilities |
-| --- | --- | --- |
-| **Layer 0 — Foundation** | `error`, `crypto`, `types`, `json_parse` | Pure-Blood FIPS 180-4 SHA-256, FNV-1a, canonical RFC 8259 JSON, strict & SLM-lenient JSON parsers, IFC product lattice |
-| **Layer 1 & 2 — Registry, Retrieval & Learning** | `registry`, `index`, `graph`, `online_learning` | ETDI SHA-256 pinning, rug-pull quarantine, inverted-posting BM25+ + SIMD `f32x8` TDWA slabs, anti-pattern negation, Markov priors, Beta-Bernoulli circuit breaker, EMA metric aligner |
-| **Layer 3 & 4 — Planning, Compiler & Wire** | `logic`, `goldilocks`, `compiler`, `wire` | Zero-rebuild Horn-clause backward chaining, `MiniScope`, 78/22 Facility Location + Jevons penalty, TSCG compact compiler, Opaque Locked-Step Banner, Universal Polyglot Parser, Plane-0 KV-cache wire |
-| **Layer 5 — Zero-Trust Security & Observability** | `security`, `approval`, `audit`, `prefetch`, `telemetry` | 3-stage `MCP-Guard`, product-lattice IFC (`$ref_N`), monotonic `PolicyEngine`, `linear OneShotApproval`, hash-chained JSONL audit log, 6-point speculative read prefetch cache, OTLP/JSON traces |
-| **Layer 6 — Runtime, Skills, Delegation & Code-Mode** | `scheduler`, `harness`, `skills`, `delegation`, `codemode` | Lock-partitioned parallel scheduler, unified `ToolLattice` facade, L0→L1→L2 `SKILL.md` progressive disclosure, role-scoped child delegation (`$child_`), sandboxed `lattice.exec` VM |
-| **Transports, Gateway, ABI & Evals** | `http_client`, `mcp`, `utcp`, `server`, `federation`, `abi_exports`, `bench`, `evals`, `live_eval`, `main` | Pure-Blood HTTP/1.1 + SSE, MCP `2025-03-26` (`stdio` & Streamable HTTP), proxy-free UTCP, concurrent `PoolTasks` router + active background Markov prefetch + `SecureMap` headers, `tool-lattice.json` federation, stateful `@export("bt_*")` ABI v2, offline & live Ollama SLM evals, benchmarks & CLI |
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-### Measured Benchmarks
-
-Measured on native Blood `0.0.24` (`blood build --opt 3 --lto full` / `blood bench`):
-
-#### 500-Tool Progressive Ablation (18 Realistic Scenarios)
-
-| Variant | Avg `\|S\|` | Simp / Cmp | Tok/Turn | Recall | Prec | F1 | Prereq | Trap | 4K / 8K / 128K | Entropy | KV% | Lat (µs) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1. DumpAll (Too Many) | 500.0 | 500.0 / 500.0 | 112,587 | 100.0% | 0.5% | 0.9% | 100.0% | 100.0% | 0 / 0 / 0% | 6.01 | 100.0% | 92 |
-| 2. Minimal3 (Too Low) | 3.0 | 3.0 / 3.0 | 547 | 12.2% | 7.4% | 8.6% | 0.0% | 10.5% | 0 / 5.6 / 5.6% | 1.00 | 100.0% | 68 |
-| 3. NaiveTopK (`k=10`, flat BM25) | 10.0 | 10.0 / 10.0 | 1,686 | 94.4% | 21.7% | 33.4% | 66.7% | 39.5% | 0 / 0 / 88.9% | 1.28 | 5.6% | 26 |
-| 4. Hybrid-TDWA-TopK (`k=8`) | 8.0 | 8.0 / 8.0 | 1,318 | 94.4% | 27.1% | 39.6% | 66.7% | 10.5% | 0 / 0 / 88.9% | 1.36 | 5.6% | 69 |
-| 5. +LogicLattice (`k=8` + Chaining) | 8.0 | 8.0 / 8.0 | 1,273 | 100.0% | 29.2% | 42.7% | 100.0% | 5.3% | 0 / 0 / 100.0% | 1.33 | 5.6% | 137 |
-| 6. +Goldilocks (Verbose JSON) | 2.3 | 1.0 / 4.3 | 377 | 100.0% | 100.0% | 100.0% | 100.0% | 0.0% | 72.2 / 100 / 100% | 0.57 | 5.6% | 290 |
-| **7. ToolLattice-Full (TSCG+Cache)** | **2.3** | **1.0 / 4.3** | **159** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **0.0%** | **100 / 100 / 100%** | **0.57** | **100.0%** | **332** |
-
-#### Multi-Scale Stress Sweep (`60 → 2,500` Tools)
-
-| Catalog Size | Index Build (ms) | P50 Select (µs) | P99 Select (µs) | Avg `\|S\|` | DumpAll Tok | Lattice Tok | Saved |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 60 | 0.71 | **172** | 351 | 2.33 | 10,208 | 159 | 98.44% |
-| 200 | 2.12 | **208** | 595 | 2.33 | 42,541 | 159 | 99.63% |
-| 500 | 5.60 | **244** | 747 | 2.33 | 112,587 | 159 | 99.86% |
-| **2,500** | **34.35** | **513** | **1,853** | **2.33** | **582,237** | **158** | **99.97%** |
-
-#### 500-Tool Zero-Lexical-Overlap Paraphrase Suite (`eval-embedders`)
-
-| Embedder | Orig-18 F1 | Para-10 Recall | Para-10 Prec | Para-10 F1 | Para-10 Trap | P50 Lat (µs) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `SubwordHash (128-D)` | 100.00% | 77.50% | 72.50% | 74.17% | 0.00% | 788.92 |
-| **`SemanticConcept (256-D)`** | **98.10%** | **92.50%** | **95.00%** | **93.33%** | **0.00%** | **601.64** |
-
-#### Native `blood bench` Statistical Microbenchmarks (`-O3`)
-
-| Benchmark | Median | P95 | Peak RSS |
-| --- | ---: | ---: | ---: |
-| `bench_plan_turn_500` (500-tool full Goldilocks turn plan) | **167.1 µs** | 170.5 µs | 5.6 MiB |
-| `bench_index_build_500` (500-tool hybrid BM25+ + SIMD TDWA build) | **5.35 ms** | 5.75 ms | 5.7 MiB |
-| `bench_mcp_guard_scan` (3-stage zero-trust manifest scan) | **833.4 ns** | 855.1 ns | 2.4 MiB |
-| `bench_sha256_etdi` (FIPS 180-4 SHA-256 manifest pin) | **715.8 ns** | 724.7 ns | 2.3 MiB |
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-### Built With
-
-* [![Blood][Blood-badge]][blood-url]
-* [![MCP 2025-03-26][MCP-badge]][MCP-url]
-* [![WebAssembly][Wasm-badge]][Wasm-url]
-* [![C11 ABI][C11-badge]][C11-url]
-* [![OpenTelemetry][Otel-badge]][Otel-url]
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-<!-- GETTING STARTED -->
-## Getting Started
-
-Follow these steps to build, test, and run **bloodytools** locally with zero external package dependencies.
-
-### Prerequisites
-
-* **Blood toolchain (`v0.0.24`+)** and **Clang 16+** (`$BLOOD_CC`)
-  ```sh
-  blood --version
-  ```
-* Optional: [`just`](https://github.com/casey/just) for task recipes in [`justfile`](justfile).
-
-### Installation
-
-1. Clone the repository
-   ```sh
-   git clone https://github.com/aswin402/bloodytools.git
-   cd bloodytools
-   ```
-2. Bind the checkout to the Blood store and run all 42 tests
-   ```sh
-   blood load .
-   blood test
-   ```
-3. Run the static checker and linter (0 errors, 0 warnings)
-   ```sh
-   blood check && blood lint
-   ```
-4. Build the LTO-optimized release binary (`2.3 MB`)
-   ```sh
-   blood build --opt 3 --lto full -o bloodytools
-   ```
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-<!-- USAGE EXAMPLES -->
-## Usage
-
-### CLI & Benchmarks
+<details>
+<summary><strong>Three Native Targets: CLI, C11 Shared Library &amp; 0-Import Edge WASM</strong></summary>
+<br />
 
 ```sh
-# Run the 500-tool progressive ablation, 60->2,500 scaling sweep, and 10-attack security suite
-./bloodytools all
+# 1. Native CLI & concurrent router daemon (2.4 MB)
+blood build --opt 3 --lto full -o bloodytools
 
-# Run individual benchmark & inspection modes
-./bloodytools ablate 500
-./bloodytools scale
-./bloodytools security
-./bloodytools inspect 500
-./bloodytools demo
-
-# Run all 11 reproducible offline/loopback subsystem evaluation suites
-./bloodytools eval-all
-
-# Run live local Ollama SLM evaluations (optional, requires local Ollama server)
-./bloodytools eval-live qwen2.5:1.5b 127.0.0.1:11434 all
-./bloodytools eval-workspace qwen2.5:1.5b 127.0.0.1:11434
-./bloodytools eval-live-paraphrase qwen2.5:1.5b 127.0.0.1:11434
-
-# Run native statistical microbenchmarks (-O3)
-blood bench
-```
-
-### Standalone MCP + HTTP Router
-
-Start the single-binary MCP `2025-03-26` Streamable HTTP + 17-route REST control-plane daemon:
-
-```sh
-# Standalone mode with 500 tools loaded
-./bloodytools serve --bind 127.0.0.1:8787 --catalog 500
-
-# Declarative multi-backend federation mode (MCP stdio + MCP HTTP + UTCP + SKILL.md + frozen policies)
-./bloodytools serve --config tool-lattice.json
-
-# Run the built-in local MCP stdio workspace server (with optional rug-pull simulation)
-./bloodytools mcp-serve-stdio /path/to/workspace --rug-pull-after=2
-```
-
-Quick smoke test against the live daemon:
-
-```sh
-curl -s http://127.0.0.1:8787/health
-curl -s -X POST http://127.0.0.1:8787/v1/plan \
-  -H 'Content-Type: application/json' \
-  -d '{"query":"Open a GitHub pull request with my local bugfix changes","budget":"slm_8k"}'
-```
-
-### C11 Shared Library & WebAssembly
-
-```sh
-# Build 871 KB stateful C11 shared library + auto-generated include/bloodytools.h
+# 2. Stateful C11 shared library (847 KB) + auto-generated include/bloodytools.h
 blood build --emit cdylib --emit-header include/bloodytools.h --opt 3 --lto full -o libbloodytools.so
 
-# Build 525.4 KB raw (211.6 KB gzipped) freestanding WebAssembly module (0 imports)
+# 3. Freestanding Edge WebAssembly module (510.8 KB raw / 207.3 KB gzipped, 0 imports)
 blood build --emit cdylib --target wasm32-unknown-unknown --opt z --lto full -o bloodytools.wasm
 
-# Run live zero-dependency cross-runtime integration demos
-python3 examples/python_ffi_demo.py   # C11 ctypes -> libbloodytools.so (0.252 ms paraphrase plan)
-node examples/wasm_edge_demo.mjs      # Pure WebAssembly.instantiate in Node.js
-bun examples/wasm_edge_demo.mjs       # Pure WebAssembly.instantiate in Bun (2.69 ms cold plan)
+# Live zero-dependency cross-runtime integration demos
+python3 examples/python_ffi_demo.py   # C11 ctypes -> 0.240 ms paraphrase plan, double-free/UAF = -6
+node examples/wasm_edge_demo.mjs      # Pure WebAssembly.instantiate in Node.js (0 npm deps)
+bun examples/wasm_edge_demo.mjs       # Pure WebAssembly.instantiate in Bun (3.71 ms cold plan)
 ```
 
-Exported stateful ABI v2 symbols declared in [`include/bloodytools.h`](include/bloodytools.h) (generation-tagged `u64` handles via `std.hot` — double-free/UAF safely returns `-6`):
-* **Engine lifecycle:** `bt_version()`, `bt_engine_new(config_json)`, `bt_engine_free(handle)`
-* **Zero-trust ingestion & skills:** `bt_engine_register_tool_json`, `bt_engine_register_skill_md`, `bt_engine_hydrate_skill_json`
-* **Planning, online learning & audit:** `bt_engine_plan_turn_json`, `bt_engine_record_feedback_json`, `bt_engine_export_state_json`, `bt_engine_import_state_json`, `bt_engine_audit_summary_json`
-* **Stateless helpers:** `bt_sha256_hex`, `bt_scan_manifest`, `bt_compile_tool_json`, `bt_parse_model_calls`
+Exported stateful ABI v2 symbols in [`include/bloodytools.h`](include/bloodytools.h) (generation-tagged `u64` handles via `std.hot`):
+* **Lifecycle:** `bt_version`, `bt_engine_new`, `bt_engine_free`
+* **Zero-Trust Ingestion & Skills:** `bt_engine_register_tool_json`, `bt_engine_register_skill_md`, `bt_engine_hydrate_skill_json`
+* **Planning, Online Learning & Audit:** `bt_engine_plan_turn_json`, `bt_engine_record_feedback_json`, `bt_engine_export_state_json`, `bt_engine_import_state_json`, `bt_engine_audit_summary_json`
+* **Pure Stateless Helpers:** `bt_sha256_hex`, `bt_scan_manifest`, `bt_compile_tool_json`, `bt_parse_model_calls`
 
-_For detailed release notes and architecture changes, see [`CHANGELOG.md`](CHANGELOG.md)._
+</details>
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
+<details>
+<summary><strong>Architecture &amp; 34 Zero-Dependency Blood Modules</strong></summary>
+<br />
 
-<!-- ROADMAP -->
-## Roadmap
+| Layer | Modules | Responsibilities |
+| :--- | :--- | :--- |
+| **Layer 0 — Foundation** | `error`, `crypto`, `types`, `json_parse` | Pure-Blood FIPS 180-4 SHA-256, FNV-1a, canonical RFC 8259 JSON, strict & SLM-lenient JSON parsers, IFC product lattice |
+| **Layer 1 & 2 — Registry & Retrieval** | `registry`, `index`, `graph`, `online_learning` | ETDI SHA-256 pinning, rug-pull quarantine, inverted BM25+ + SIMD `f32x8` TDWA slabs, O(N) top-K, anti-pattern negation, Markov priors, circuit breaker, EMA aligner |
+| **Layer 3 & 4 — Planning & Wire** | `logic`, `goldilocks`, `compiler`, `wire` | Precomputed Horn-clause backward chaining, `MiniScope`, dense integer-slot Goldilocks, TSCG compiler, Opaque Locked-Step Banner, Polyglot Parser, Plane-0 KV wire |
+| **Layer 5 — Security & Persistence** | `security`, `approval`, `audit`, `storage`, `prefetch`, `telemetry` | 3-stage `MCP-Guard`, product-lattice IFC (`$ref_N`), frozen `PolicyEngine`, `linear OneShotApproval`, SHA-256 audit log, atomic disk ledger, speculative prefetch, OTLP traces |
+| **Layer 6 — Runtime & Agents** | `scheduler`, `harness`, `skills`, `delegation`, `codemode` | `shareable service` parallel scheduler, cached `ToolLattice` facade, L0-L1-L2 `SKILL.md` disclosure, role-scoped delegation, sandboxed `lattice.exec` VM |
+| **Transports, Gateway, ABI & UI** | `http_client`, `mcp`, `utcp`, `server`, `federation`, `abi_exports`, `tui`, `bench`, `evals`, `live_eval`, `main` | HTTP/1.1 + SSE, MCP `2025-03-26`, proxy-free UTCP, concurrent `PoolTasks` router + active background prefetch + `SecureMap` headers, federation, ABI v2, ANSI `tui`, evals & CLI |
 
-- [x] **v0.0.1** — Full zero-dependency native Blood rebuild (all 6 engine layers, linear `OneShotApproval`, `shareable service` parallel scheduler, live MCP `2025-03-26` + UTCP transports, standalone router daemon, federation, C11 `cdylib`, and `wasm32` target)
-- [x] **v0.0.2** — SIMD `f32x8` contiguous slabs & zero-rebuild planning (`513 µs` P50 at 2,500 tools, `167.1 µs` median `plan_turn_500`), `93.33%` F1 500-tool paraphrase recall, stateful generation-tagged C11 & 0-import Edge WASM ABI v2 with live Python/Node/Bun demos, concurrent `PoolTasks` router + active background Markov prefetch + `SecureMap` headers, and live Ollama SLM eval harnesses (`eval-live`, `eval-workspace`, `eval-live-paraphrase`)
-- [ ] **v0.0.3** — Persistent `pkg/bsqlite` learned-state & hash-chained audit ledger backend + interactive `pkg/tui` live working-set inspector
-- [ ] **v0.0.4** — Native TLS (`pkg/http/tls`) upstream federation & HTTP/2 streaming MCP transport
+</details>
 
-See the [open issues](https://github.com/aswin402/bloodytools/issues) for a full list of proposed features and known issues.
+<details>
+<summary><strong>Roadmap, Contributing &amp; License</strong></summary>
+<br />
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
+- [x] **v0.0.1** — Complete zero-dependency native Blood rebuild (all 6 layers, linear `OneShotApproval`, `shareable service` scheduler, MCP `2025-03-26`, UTCP, federation, C11 + WASM32)
+- [x] **v0.0.2** — SIMD `f32x8` slabs, 500-tool paraphrase suite (`93.33%` F1), zero-rebuild planning, `SecureMap` headers, stateful generation-tagged ABI v2, concurrent `PoolTasks` router + active background Markov prefetch, live Ollama eval harnesses
+- [x] **v0.0.3** — Dense integer-slot Goldilocks + O(N) top-K (`212 us` P50 @ 2,500 tools, `103.3 us` `plan_turn_500`), zero-clone `approved_cache`, crash-safe `Fs.write_atomic` persistence ledger (`--data-dir`), interactive ANSI `tui` inspector, live 1.2B LFM2.5 SLM head-to-head benchmarks (`100.0%` completion, `18.6x` faster inference)
+- [ ] **v0.0.4** — Native TLS (`pkg/http/tls`) upstream federation, HTTP/2 streaming MCP transport, and PGO (`--pgo`) release pipeline
 
-<!-- CONTRIBUTING -->
-## Contributing
+**Contributing:** Fork the repo, create a branch (`feat/your-change`), run `blood test && blood check && blood lint`, and open a Pull Request. Distributed under the **MIT License** ([`LICENSE`](LICENSE)). See [`CHANGELOG.md`](CHANGELOG.md) for full release history.
 
-Contributions are what make the open-source community such an amazing place to learn, inspire, and create. Any contributions you make are **greatly appreciated**.
+</details>
 
-1. Fork the Project
-2. Create your Feature Branch (`git checkout -b feature/AmazingFeature`)
-3. Run the verification gate (`blood test && blood check && blood lint`)
-4. Commit your Changes (`git commit -m 'feat: add AmazingFeature'`)
-5. Push to the Branch (`git push origin feature/AmazingFeature`)
-6. Open a Pull Request
+---
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
+<div align="center">
 
-### Top contributors
+[![Blood Lang][stack-blood]][blood-url]
+[![MCP 2025-03-26][stack-mcp]][mcp-url]
+[![WebAssembly][stack-wasm]][wasm-url]
+[![C11 ABI][stack-c11]][c11-url]
+[![OpenTelemetry][stack-otel]][otel-url]
 
-<a href="https://github.com/aswin402/bloodytools/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=aswin402/bloodytools" alt="contrib.rocks image" />
-</a>
+<br />
 
-<!-- LICENSE -->
-## License
+<sub>Built with Kurohi craftsmanship by <a href="https://github.com/aswin402">aswin402</a> &middot; Distributed under the <strong>MIT License</strong> &middot; <a href="#readme-top">Back to top ↑</a></sub>
 
-Distributed under the **MIT License**. See [`LICENSE`](LICENSE) for more information.
+<br /><br />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/footer-kurohi-sumie-waves-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="./assets/footer-kurohi-sumie-waves-light.png">
+  <img alt="Kurohi Sumi-e Ink & Watercolor Waves Footer" src="./assets/footer-kurohi-sumie-waves-dark.png" width="100%">
+</picture>
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-<!-- CONTACT -->
-## Contact
-
-**aswin402** — [aswinvishal402@gmail.com](mailto:aswinvishal402@gmail.com)
-
-Project Link: [https://github.com/aswin402/bloodytools](https://github.com/aswin402/bloodytools)
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-<!-- ACKNOWLEDGMENTS -->
-## Acknowledgments
-
-* [tool-lattice](https://github.com/aswin402/tool-lattice) — Original Rust research engine & benchmark suite that inspired this native Blood port
-* [Blood Programming Language](https://github.com/anomalyco/blood) — Linear ownership, algebraic effects, and zero-overhead native/C/WASM compilation
-* [Model Context Protocol (MCP 2025-03-26)](https://modelcontextprotocol.io/) & [Universal Tool Calling Protocol (UTCP)](https://www.utcp.io/)
-* [Best-README-Template](https://github.com/othneildrew/Best-README-Template) — Documentation layout structure
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
+</div>
 
 <!-- MARKDOWN LINKS & IMAGES -->
-[contributors-shield]: https://img.shields.io/github/contributors/aswin402/bloodytools.svg?style=for-the-badge
-[contributors-url]: https://github.com/aswin402/bloodytools/graphs/contributors
-[forks-shield]: https://img.shields.io/github/forks/aswin402/bloodytools.svg?style=for-the-badge
-[forks-url]: https://github.com/aswin402/bloodytools/network/members
-[stars-shield]: https://img.shields.io/github/stars/aswin402/bloodytools.svg?style=for-the-badge
-[stars-url]: https://github.com/aswin402/bloodytools/stargazers
-[issues-shield]: https://img.shields.io/github/issues/aswin402/bloodytools.svg?style=for-the-badge
-[issues-url]: https://github.com/aswin402/bloodytools/issues
-[license-shield]: https://img.shields.io/github/license/aswin402/bloodytools.svg?style=for-the-badge
-[license-url]: https://github.com/aswin402/bloodytools/blob/main/LICENSE
-[blood-shield]: https://img.shields.io/badge/Blood-v0.0.24-B8231A?style=for-the-badge
+[release-shield]: https://img.shields.io/badge/RELEASE-v0.0.3-ff2414?style=for-the-badge&labelColor=0d090a
+[release-url]: https://github.com/aswin402/bloodytools/releases
+[tests-shield]: https://img.shields.io/badge/TESTS-44%2F44_PASS-5ee6b0?style=for-the-badge&labelColor=0d090a
+[quickstart-url]: #quick-start
+[blood-shield]: https://img.shields.io/badge/BLOOD-v0.0.24-ff8c42?style=for-the-badge&labelColor=0d090a
 [blood-url]: https://github.com/anomalyco/blood
-[Blood-badge]: https://img.shields.io/badge/Blood_Lang-0.0.24-B8231A?style=for-the-badge
-[MCP-badge]: https://img.shields.io/badge/MCP-2025--03--26-181412?style=for-the-badge
-[MCP-url]: https://modelcontextprotocol.io/
-[Wasm-badge]: https://img.shields.io/badge/WebAssembly-212_KB_gz-654FF0?style=for-the-badge&logo=webassembly&logoColor=white
-[Wasm-url]: https://webassembly.org/
-[C11-badge]: https://img.shields.io/badge/C11_ABI-libbloodytools.so-555555?style=for-the-badge&logo=c&logoColor=white
-[C11-url]: https://github.com/aswin402/bloodytools/blob/main/include/bloodytools.h
-[Otel-badge]: https://img.shields.io/badge/OpenTelemetry-OTLP%2FJSON-F5A800?style=for-the-badge&logo=opentelemetry&logoColor=black
-[Otel-url]: https://opentelemetry.io/
+[latency-shield]: https://img.shields.io/badge/2.5K_TOOLS-212_us_P50-ffd07b?style=for-the-badge&labelColor=0d090a
+[benchmarks-url]: #visual-benchmark-breakdown
+[license-shield]: https://img.shields.io/badge/LICENSE-MIT-78dcff?style=for-the-badge&labelColor=0d090a
+[license-url]: ./LICENSE
+[stack-blood]: https://img.shields.io/badge/Blood_Lang-0.0.24-0d090a?style=for-the-badge&labelColor=0d090a&color=ff2414
+[stack-mcp]: https://img.shields.io/badge/MCP-2025--03--26-0d090a?style=for-the-badge&labelColor=0d090a&color=ff8c42
+[mcp-url]: https://modelcontextprotocol.io/
+[stack-wasm]: https://img.shields.io/badge/WASM32-207_KB_gz_(0_imports)-0d090a?style=for-the-badge&logo=webassembly&logoColor=c482ff&labelColor=0d090a&color=c482ff
+[wasm-url]: https://webassembly.org/
+[stack-c11]: https://img.shields.io/badge/C11_ABI-libbloodytools.so-0d090a?style=for-the-badge&logo=c&logoColor=78dcff&labelColor=0d090a&color=78dcff
+[c11-url]: ./include/bloodytools.h
+[stack-otel]: https://img.shields.io/badge/OpenTelemetry-OTLP%2FJSON-0d090a?style=for-the-badge&logo=opentelemetry&logoColor=ffd07b&labelColor=0d090a&color=ffd07b
+[otel-url]: https://opentelemetry.io/

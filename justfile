@@ -44,5 +44,8 @@ run-evals: release
 demo: release
     ./bloodytools demo
 
+tui catalog="500": release
+    ./bloodytools tui {{catalog}}
+
 serve bind="127.0.0.1:8787" catalog="60": release
     ./bloodytools serve --bind {{bind}} --catalog {{catalog}}

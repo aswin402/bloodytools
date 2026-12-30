@@ -107,6 +107,7 @@ priv fn run_serve_cli(args: [str]) needs { std.sys.Host, std.tasks.Tasks } fails
     let workspace = "."
     let skills_dir: Option<str> = .None
     let audit_log: Option<str> = .None
+    let data_dir: Option<str> = .None
     let catalog_size: u64 = 60u64
 
     let i: u64 = 0
@@ -127,6 +128,9 @@ priv fn run_serve_cli(args: [str]) needs { std.sys.Host, std.tasks.Tasks } fails
         } else if a == "--audit-log" && i + 1 < args.len() {
             audit_log = .Some(args[i + 1].clone())
             i += 2
+        } else if a == "--data-dir" && i + 1 < args.len() {
+            data_dir = .Some(args[i + 1].clone())
+            i += 2
         } else if a == "--catalog" && i + 1 < args.len() {
             catalog_size = (try std.num.parse_u64(args[i + 1])).ok() ?? 60u64
             i += 2
@@ -140,6 +144,11 @@ priv fn run_serve_cli(args: [str]) needs { std.sys.Host, std.tasks.Tasks } fails
         let bind_addr = bind_override ?? cfg.bind.clone()
         let (state, hub, summary) = bootstrap_federated_router(cfg)?
         defer hub.close()
+        if data_dir is .Some(ddir) {
+            let load_rep = LedgerStore.new(ddir).load_into_router_state(mut state)?
+            state.data_dir = .Some(ddir.clone())
+            out_line("Loaded crash-safe ledger '${ddir}': state=${load_rep.restored_state} approvals=${load_rep.restored_approvals} verified_audit=${load_rep.verified_audit_entries}")
+        }
         out_line("Federated bootstrap synced ${summary.backends_synced.len()} backend(s): registered=${summary.registered} poisoned=${summary.poisoned} rug_pulls=${summary.rug_pulls}")
         serve_federated_forever(bind_addr, mut state, mut hub)?
         return
@@ -160,6 +169,11 @@ priv fn run_serve_cli(args: [str]) needs { std.sys.Host, std.tasks.Tasks } fails
     let world = WorldState.new().with_predicates(["env:network", "env:git_repo", "env:docker", "env:kubeconfig"])
     let state = RouterState.new(move lat, move skills, move world)
     if audit_log is .Some(al) { state.audit = AuditLog.new().with_file_sink(al) }
+    if data_dir is .Some(ddir) {
+        let load_rep = LedgerStore.new(ddir).load_into_router_state(mut state)?
+        state.data_dir = .Some(ddir.clone())
+        out_line("Loaded crash-safe ledger '${ddir}': state=${load_rep.restored_state} approvals=${load_rep.restored_approvals} verified_audit=${load_rep.verified_audit_entries}")
+    }
     let bind_addr = bind_override ?? "127.0.0.1:8787"
     serve_forever(bind_addr, move state)?
 }
@@ -172,9 +186,10 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out_line("  scale             Run 60 / 200 / 500 / 2,500 scaling benchmark")
     out_line("  security          Run 10-attack security kernel & parallel scheduler benchmark")
     out_line("  inspect [N]       Print per-scenario working sets, chains, missing/leaked tools")
+    out_line("  tui [N] [OPTS]    Interactive ANSI terminal working-set inspector (--once QUERY | --no-color)")
     out_line("  demo              Run interactive end-to-end engine demo")
     out_line("  serve [OPTS]      Start standalone MCP 2025-03-26 + REST router daemon")
-    out_line("                    (--config FILE | --bind HOST:PORT | --workspace DIR | --skills-dir DIR | --audit-log FILE | --catalog N)")
+    out_line("                    (--config FILE | --bind HOST:PORT | --workspace DIR | --skills-dir DIR | --audit-log FILE | --data-dir DIR | --catalog N)")
     out_line("  mcp-serve-stdio <WS> [--rug-pull-after=N]   Run local MCP stdio workspace server")
     out_line("  eval-all          Run all 11 reproducible offline/loopback subsystem evaluation suites")
     out_line("  eval-{online,codemode,embedders,delegation,skills,approvals,prefetch,telemetry,protocols,server,federation}")
@@ -208,6 +223,10 @@ pub fn main() -> u8 {
         } else if cmd == "inspect" {
             let n = if args.len() > 1 { (try std.num.parse_u64(args[1])).ok() ?? 500u64 } else { 500u64 }
             print_inspect(n)
+            .Ok(())
+        } else if cmd == "tui" {
+            let rest = if args.len() > 1 { args.view_of()[1..args.len()] } else { args.view_of()[0..0] }
+            run_tui_cli(rest)
             .Ok(())
         } else if cmd == "demo" {
             try run_demo()

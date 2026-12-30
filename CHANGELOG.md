@@ -5,6 +5,35 @@ All notable changes to **bloodytools** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.3] - 2026-12-31
+
+Dense integer-slot hot-path optimization (**6.79x faster than Rust at 2,500 tools**), crash-safe atomic disk persistence (`--data-dir`), interactive ANSI terminal inspector (`bloodytools tui`), verified live 1.2B SLM head-to-head benchmarks (**100.0% completion, 18.6x faster end-to-end inference**), and Kurohi Master documentation redesign.
+
+### ⚡ Performance
+
+- **Dense Integer-Slot Goldilocks Optimizer & O(N) Top-K Retrieval (`src/goldilocks.blood`, `src/index.blood`, `src/harness.blood`):**
+  - Replaced inner-loop string-keyed `Map<str, ...>` caches (`sim_cache`, `clause_maps`, `aspect_cov_cache`) with dense `0..pool_n` flat matrices (`sim_matrix`, `clause_scores`, `aspect_scores`) and zero-allocation two-pass log-sum-exp `shannon_decision_entropy_indexed`.
+  - Replaced full `O(N log N)` sorting in `HybridToolIndex.score_top_candidates` with an `O(N)` fixed-capacity top-K buffer with early anti-pattern cutoff, precomputed `IndexedTool.action_verb`, and AVX2 `f32x8` `tool_similarity_slots`.
+  - Added zero-clone `approved_cache` inside `ToolLattice.plan_turn` so unfiltered / `approved_only()` turns never deep-clone the full tool catalog.
+- **Measured `--opt 3 --lto full` Benchmarks:**
+  - **Scale `N=2,500`:** `513 us` → **`212 us` P50** (**7.68x** faster than `v0.0.1`, **6.79x** faster than Rust's `1,440 us`); **P99:** `1,853 us` → **`491 us`** (**14.81x** faster than `v0.0.1`).
+  - **Scale `N=500`:** `244 us` → **`129 us` P50** (`274 us` P99); **500-tool ablation:** `332 us` → **`185 us`** avg (**8.67x** faster than Rust's `1,604 us`).
+  - **`blood bench` `bench_plan_turn_500`:** `167.1 us` → **`103.3 us` median** (`107.6 us` p95, `5.5 MiB` peak RSS).
+
+### 🚀 Added
+
+- **Crash-Safe Atomic Disk Persistence Ledger (`src/storage.blood`, `src/approval.blood`, `src/server.blood`, `src/main.blood`):**
+  - Built directly on Blood `std.sys.Fs.write_atomic` (`O_EXCL` temp file + atomic rename) with zero external dependencies.
+  - Persists `state.json` (online aligner, Markov graph, `WorldState` predicates, router counters), `approvals.json` (cryptographic single-use `ApprovalStore` token hashes), and `audit.jsonl` (tamper-evident SHA-256 hash chain verified fail-closed on reload).
+  - Added `--data-dir DIR` CLI option to `bloodytools serve`, automatic persistence on mutating routes, `POST /v1/state/flush`, and `"persisted"` / `"data_dir"` fields in `GET /health`.
+- **Interactive ANSI Terminal Inspector (`src/tui.blood`, `src/main.blood`):**
+  - Added `bloodytools tui [N] [--once QUERY] [--no-color]` showing live working sets, `READY` / `LOCKED` / `DONE` frontiers, token compression bars, TSCG wire projections, and interactive `:world +pred/-pred`, `:budget 4k|8k|128k`, `:embedder subword|concept` controls.
+- **Verified Live 1.2B SLM Head-to-Head Benchmarks (`mivi-lfm25-instruct-exact-bench:latest`, 500 Tools, 8 Stateful Tasks):**
+  - `ToolLattice-Native`: **100.0%** completion, **100.0%** Turn-1 valid, **0.0%** traps, **368** avg prompt tokens, **1,427 ms** avg wall latency (**18.6x faster** than `ManyTools-40` at `50.0%` / `26,486 ms`, and **12.1x faster** than `NaiveTopK-10` at `87.5%` / `17,307 ms`).
+  - `eval-workspace`: verified live MCPTox quarantine, `1/200` tool selection (`87` compact tokens), live SLM `fs.read_file` execution, and frozen `.env` policy block.
+- **Kurohi Master README & Adaptive Assets (`README.md`, `assets/hero-dark.jpg`, `assets/hero-light.jpg`):**
+  - Upgraded `README.md` to Kurohi Master style with dark/light `1280x488` Japanese Neo-Traditional Ink & Watercolor panoramic hero banners and adaptive Sumi-e wave footers.
+
 ## [0.0.2] - 2026-12-30
 
 Major performance, concurrency, security, ABI, and live-evaluation release — pushing native Blood planning latency **3.18× faster at 2,500 tools** (**2.81× faster than the original Rust implementation**), adding stateful generation-tagged C11 & freestanding Edge WASM engine handles, a concurrent multi-client router with active background Markov speculative prefetching, and live local Ollama SLM evaluation harnesses.

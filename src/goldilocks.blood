@@ -171,15 +171,57 @@ pub fn GoldilocksOptimizer.new(move config: GoldilocksConfig, logic: LogicEngine
     GoldilocksOptimizer { config, logic }
 }
 
-priv struct BundleCandidate {
-    primary_id: str
-    bundle: Vec<str>
+priv struct BundleCandidateIdx {
+    primary_p: u64
+    bundle_p: Vec<u64>
     delta_f: f64
     greedy_score: f64
     delta_clause_sum: f64
     delta_aspect_w: f64
     delta_confusion: f64
     bundle_tokens: u64
+}
+
+/// Zero-allocation indexed Shannon decision entropy (nats) over `selected_p ++ bundle_p`.
+priv fn shannon_decision_entropy_indexed(
+    selected_p: [u64],
+    bundle_p: [u64],
+    pool_u: [f64],
+    temperature: f64,
+) -> f64 {
+    let total = selected_p.len() + bundle_p.len()
+    if total <= 1u64 { return 0.0 }
+    let t: f64 = std.f64.max(temperature, 1e-4)
+    let inv_t: f64 = 1.0 / t
+    let max_u: f64 = std.f64.NEG_INFINITY
+    for i in 0u64..selected_p.len() {
+        let u = pool_u[selected_p[i]]
+        if u > max_u { max_u = u }
+    }
+    for i in 0u64..bundle_p.len() {
+        let u = pool_u[bundle_p[i]]
+        if u > max_u { max_u = u }
+    }
+    if !std.f64.is_finite(max_u) { max_u = 0.0 }
+
+    // Two-pass log-sum-exp identity: H = ln(Z) - (1/Z) * sum(e_i * x_i) -> ZERO heap allocation!
+    let sum_exp: f64 = 0.0
+    let weighted_x: f64 = 0.0
+    for i in 0u64..selected_p.len() {
+        let x = (pool_u[selected_p[i]] - max_u) * inv_t
+        let e = std.f64.exp(x)
+        sum_exp += e
+        weighted_x += e * x
+    }
+    for i in 0u64..bundle_p.len() {
+        let x = (pool_u[bundle_p[i]] - max_u) * inv_t
+        let e = std.f64.exp(x)
+        sum_exp += e
+        weighted_x += e * x
+    }
+    if sum_exp <= 1e-12 { return 0.0 }
+    let h = std.f64.ln(sum_exp) - (weighted_x / sum_exp)
+    std.f64.max(h, 0.0)
 }
 
 /// Computes Shannon decision entropy (in nats) over softmax utilities of selected tools.
@@ -442,18 +484,43 @@ pub fn GoldilocksOptimizer.select_with_aligner(
         }
     }
 
-    // Active pool & feasible pool
+    // Active pool & dense integer slot indexing `0..pool_n` (eliminates all inner-loop Maps & string formatting!)
     let active_pool: Vec<str> = token_costs.keys()
     active_pool.sort()
-    let feasible_pool: Vec<str> = []
-    for id in active_pool {
+    let pool_n: u64 = active_pool.len()
+    let pool_idx: Map<str, u64> = Map.with_capacity(pool_n)
+    let pool_index_slot: Vec<Option<u64>> = Vec.with_capacity(pool_n)
+    let pool_tok: Vec<u64> = Vec.with_capacity(pool_n)
+    let pool_vtok: Vec<u64> = Vec.with_capacity(pool_n)
+    let pool_u: Vec<f64> = Vec.with_capacity(pool_n)
+    let pool_rel: Vec<f64> = Vec.with_capacity(pool_n)
+    let pool_is_skill: Vec<bool> = Vec.with_capacity(pool_n)
+    let feasible_pool: Vec<str> = Vec.with_capacity(pool_n)
+
+    for p in 0u64..pool_n {
+        let id = active_pool[p]
+        pool_idx.insert(id.clone(), p)
+        pool_index_slot.push(index.slot_of(id))
+        let tok = token_costs.get_cloned_str(id) ?? 40u64
+        pool_tok.push(tok)
+        pool_vtok.push(verbose_costs.get_cloned_str(id) ?? tok)
+        pool_u.push(base_utility.get_cloned_str(id) ?? 0.0)
+        pool_rel.push(rel_map.get_cloned_str(id) ?? 0.0)
+        let is_sk = if lookup_tool_slot(id, indexed_fast, index, by_id) is .Some(slot) {
+            tools[slot].r#namespace == "skill"
+        } else {
+            false
+        }
+        pool_is_skill.push(is_sk)
         let is_f = if feasibility_map.get_view_str(id) is .Some(f) { f.is_feasible() } else { true }
         if is_f { feasible_pool.push(id.clone()) }
     }
 
-    // Clause-level Facility Location score matrix
-    let clause_maps: Vec<Map<str, f64>> = Vec.with_capacity(clauses.len())
-    for c in clauses {
+    // Flat Clause-level Facility Location matrix `clause_scores[c_idx * pool_n + p]`
+    let n_clauses_u: u64 = clauses.len()
+    let clause_scores: Vec<f64> = Vec.filled(n_clauses_u * pool_n, 0.0)
+    for c_idx in 0u64..n_clauses_u {
+        let c = clauses[c_idx]
         let cmap = index.score_clause_subset(c, feasible_pool.view_of(), embedder)
         if has_aligner && aligner is .Some(al) {
             let c_terms = tokenize_query_terms(c)
@@ -478,54 +545,89 @@ pub fn GoldilocksOptimizer.select_with_aligner(
                 cmap.insert(lid.clone(), sc * 0.15)
             }
         }
-        clause_maps.push(move cmap)
+        let row_off = c_idx * pool_n
+        let c_keys: [str] = cmap.keys_view()
+        let c_vals: [f64] = cmap.values_view()
+        for ki in 0u64..c_keys.len() {
+            if pool_idx.get_cloned_str(c_keys[ki]) is .Some(p) {
+                clause_scores[row_off + p] = c_vals[ki]
+            }
+        }
     }
 
     let aspects = index.extract_query_aspects(query)
+    let n_aspects: u64 = aspects.len()
     let total_aspect_weight: f64 = 0.0
     for a in aspects { total_aspect_weight += a.weight }
     if total_aspect_weight < 1e-9 { total_aspect_weight = 1e-9 }
 
-    let aspect_cov_cache: Map<str, Vec<f64>> = Map.new()
-    for id in active_pool {
-        let vec: Vec<f64> = Vec.with_capacity(aspects.len())
-        for asp in aspects {
-            let base_cov = index.aspect_coverage(id, asp.term)
+    // Flat Aspect-Coverage matrix `aspect_scores[p * n_aspects + a_idx]`
+    let aspect_scores: Vec<f64> = Vec.filled(pool_n * n_aspects, 0.0)
+    for p in 0u64..pool_n {
+        let row_off = p * n_aspects
+        let idx_slot_opt = pool_index_slot[p]
+        let id = active_pool[p]
+        for a_idx in 0u64..n_aspects {
+            let term = aspects[a_idx].term
+            let base_cov = match idx_slot_opt {
+                .Some(s) => index.aspect_coverage_slot(s, term),
+                .None => index.aspect_coverage(id, term),
+            }
             let cov = if has_aligner && aligner is .Some(al) {
-                std.f64.max(base_cov, al.aspect_alias_coverage(asp.term, id))
+                std.f64.max(base_cov, al.aspect_alias_coverage(term, id))
             } else {
                 base_cov
             }
-            vec.push(cov)
+            aspect_scores[row_off + a_idx] = cov
         }
-        aspect_cov_cache.insert(id.clone(), move vec)
     }
 
-    // Pairwise sibling confusion excess cache keyed by `"a\0b"`
-    let sim_cache: Map<str, f64> = Map.new()
-    for i in 0u64..active_pool.len() {
-        let j: u64 = i + 1
-        while j < active_pool.len() {
-            let sim = index.tool_similarity(active_pool[i], active_pool[j])
+    // Flat Symmetric Pairwise Sibling Confusion Excess Matrix `sim_matrix[i * pool_n + j]`
+    // Zero `"a|b"` string formatting, zero hash lookups, direct AVX2 `f32x8` slot cosine!
+    let sim_matrix: Vec<f64> = Vec.filled(pool_n * pool_n, 0.0)
+    for i in 0u64..pool_n {
+        let si_opt = pool_index_slot[i]
+        let j: u64 = i + 1u64
+        while j < pool_n {
+            let sim = match (si_opt, pool_index_slot[j]) {
+                (.Some(si), .Some(sj)) => index.tool_similarity_slots(si, sj),
+                _ => index.tool_similarity(active_pool[i], active_pool[j]),
+            }
             if sim > opt.config.confusion_threshold {
                 let excess = sim - opt.config.confusion_threshold
-                sim_cache.insert("${active_pool[i]}|${active_pool[j]}", excess)
-                sim_cache.insert("${active_pool[j]}|${active_pool[i]}", excess)
+                sim_matrix[i * pool_n + j] = excess
+                sim_matrix[j * pool_n + i] = excess
             }
-            j += 1
+            j += 1u64
         }
     }
 
-    // Step 3: Incremental Cost-Normalized Submodular Greedy
-    let selected_ids: Vec<str> = []
-    let selected_set: Set<str> = Set.new()
-    let roles: Map<str, ToolRole> = Map.new()
-    let marginal_gains: Map<str, f64> = Map.new()
+    // Pre-index candidates & their prerequisite slot indices ONCE before greedy iterations
+    let cand_p: Vec<u64> = Vec.with_capacity(candidates.len())
+    let cand_prereqs_p: Vec<Vec<u64>> = Vec.with_capacity(candidates.len())
+    for cand_id in candidates {
+        let .Some(cp) = pool_idx.get_cloned_str(cand_id) else { continue }
+        let .Some(feas) = feasibility_map.get_view_str(cand_id) else { continue }
+        let pres_p: Vec<u64> = []
+        for pre in feas.prerequisites() {
+            if pool_idx.get_cloned_str(pre) is .Some(pp) && !pres_p.contains(pp) {
+                pres_p.push(pp)
+            }
+        }
+        cand_p.push(cp)
+        cand_prereqs_p.push(move pres_p)
+    }
+
+    // Step 3: Dense-Integer Zero-Hash Incremental Cost-Normalized Submodular Greedy
+    let selected_p: Vec<u64> = Vec.with_capacity(budget.max_tools)
+    let selected_mask: Vec<bool> = Vec.filled(pool_n, false)
+    let selected_roles: Vec<ToolRole> = Vec.with_capacity(budget.max_tools)
+    let selected_gains: Vec<f64> = Vec.with_capacity(budget.max_tools)
     let execution_chains: Vec<Vec<str>> = []
 
-    let n_clauses: f64 = if clause_maps.len() > 0 { clause_maps.len().to_f64() } else { 1.0 }
-    let best_clause_cov: Vec<f64> = Vec.filled(clause_maps.len(), 0.0)
-    let best_aspect_cov: Vec<f64> = Vec.filled(aspects.len(), 0.0)
+    let n_clauses: f64 = if n_clauses_u > 0u64 { n_clauses_u.to_f64() } else { 1.0 }
+    let best_clause_cov: Vec<f64> = Vec.filled(n_clauses_u, 0.0)
+    let best_aspect_cov: Vec<f64> = Vec.filled(n_aspects, 0.0)
     let current_clause_sum: f64 = 0.0
     let current_aspect_weighted: f64 = 0.0
     let current_primary_utility: f64 = 0.0
@@ -535,90 +637,72 @@ pub fn GoldilocksOptimizer.select_with_aligner(
     let used_tokens: u64 = 0
     let current_obj: f64 = 0.0
     let stop_reason = StopReason.CandidatesExhausted
+    let max_tok_f: f64 = if budget.max_tool_tokens > 0 { budget.max_tool_tokens.to_f64() } else { 1.0 }
+    let min_chain_u = std.f64.max(opt.config.prereq_chain_min_utility, 0.45 * max_utility)
+    let cliff_cut = max_utility * opt.config.relative_utility_cliff
 
     while true {
-        if selected_ids.len() >= budget.max_tools {
+        if selected_p.len() >= budget.max_tools {
             stop_reason = StopReason.CardinalityCap
             break
         }
 
-        let best_bundle: Option<BundleCandidate> = .None
+        let best_bundle: Option<BundleCandidateIdx> = .None
         let saw_budget_blocked = false
 
-        for cand_id in candidates {
-            if selected_set.contains(cand_id) { continue }
-            let .Some(feas) = feasibility_map.get_view_str(cand_id) else { continue }
-            let primary_u = base_utility.get_cloned_str(cand_id) ?? 0.0
+        for ci in 0u64..cand_p.len() {
+            let cp = cand_p[ci]
+            if selected_mask[cp] { continue }
+            let primary_u = pool_u[cp]
 
-            let prereqs_to_add: Vec<str> = []
-            for pre in feas.prerequisites() {
-                if !selected_set.contains(pre) && !prereqs_to_add.contains(pre) {
-                    prereqs_to_add.push(pre.clone())
+            // Idle-Turn Skill Precision Guard
+            if !selected_p.is_empty() && pool_is_skill[cp] && pool_rel[cp] < 0.52 {
+                continue
+            }
+
+            let raw_pres: [u64] = cand_prereqs_p[ci].view_of()
+            let bundle_p: Vec<u64> = Vec.with_capacity(raw_pres.len() + 1u64)
+            for pi in 0u64..raw_pres.len() {
+                let pp = raw_pres[pi]
+                if !selected_mask[pp] {
+                    bundle_p.push(pp)
                 }
             }
 
-            // Idle-Turn Skill Precision Guard
-            let is_skill_cand = if lookup_tool_slot(cand_id, indexed_fast, index, by_id) is .Some(slot) {
-                tools[slot].r#namespace == "skill"
-            } else {
-                false
-            }
-            if !selected_ids.is_empty() && is_skill_cand && (rel_map.get_cloned_str(cand_id) ?? 0.0) < 0.52 {
-                continue
-            }
-
             // Multi-hop prerequisite gate
-            let min_chain_u = std.f64.max(opt.config.prereq_chain_min_utility, 0.45 * max_utility)
-            if !prereqs_to_add.is_empty() && !selected_ids.is_empty() && primary_u < min_chain_u {
+            if !bundle_p.is_empty() && !selected_p.is_empty() && primary_u < min_chain_u {
                 continue
             }
-
-            let bundle: Vec<str> = move prereqs_to_add
-            bundle.push(cand_id.clone())
+            bundle_p.push(cp)
 
             let bundle_tokens: u64 = 0
-            for b_id in bundle {
-                bundle_tokens += token_costs.get_cloned_str(b_id) ?? 40
+            for bi in 0u64..bundle_p.len() {
+                bundle_tokens += pool_tok[bundle_p[bi]]
             }
 
-            if selected_ids.len() + bundle.len() > budget.max_tools { continue }
+            if selected_p.len() + bundle_p.len() > budget.max_tools { continue }
             if used_tokens + bundle_tokens > budget.max_tool_tokens {
                 saw_budget_blocked = true
                 continue
             }
 
-            // 1. Clause-Level Facility-Location gain
+            // 1. Clause-Level Facility-Location gain (pure flat array scan!)
             let delta_clause_sum: f64 = 0.0
-            for c_idx in 0u64..clause_maps.len() {
+            for c_idx in 0u64..n_clauses_u {
                 let prev_c = best_clause_cov[c_idx]
                 let new_c = prev_c
-                for b_id in bundle {
-                    if clause_maps[c_idx].get_cloned_str(b_id) is .Some(sc) && sc > new_c {
-                        new_c = sc
-                    }
+                let row_off = c_idx * pool_n
+                for bi in 0u64..bundle_p.len() {
+                    let sc = clause_scores[row_off + bundle_p[bi]]
+                    if sc > new_c { new_c = sc }
                 }
                 if new_c > prev_c { delta_clause_sum += new_c - prev_c }
             }
             let delta_clause_cov = delta_clause_sum / n_clauses
 
-            // 2. Word-Aspect Facility-Location gain
-            let delta_aspect_w: f64 = 0.0
-            for a_idx in 0u64..aspects.len() {
-                let prev_a = best_aspect_cov[a_idx]
-                let new_a = prev_a
-                for b_id in bundle {
-                    if aspect_cov_cache.get_view_str(b_id) is .Some(cv) && cv[a_idx] > new_a {
-                        new_a = cv[a_idx]
-                    }
-                }
-                if new_a > prev_a {
-                    delta_aspect_w += aspects[a_idx].weight * (new_a - prev_a)
-                }
-            }
-
             // Single-clause saturation guard
-            if clause_maps.len() == 1
-                && selected_ids.len() >= budget.min_tools
+            if n_clauses_u == 1u64
+                && selected_p.len() >= budget.min_tools
                 && best_clause_cov[0] >= 0.72
                 && delta_clause_cov < 0.12
             {
@@ -626,38 +710,49 @@ pub fn GoldilocksOptimizer.select_with_aligner(
             }
 
             // Relative Utility Cliff Gate
-            if selected_ids.len() >= budget.min_tools
-                && primary_u < max_utility * opt.config.relative_utility_cliff
+            if selected_p.len() >= budget.min_tools
+                && primary_u < cliff_cut
                 && delta_clause_cov < 0.08
             {
                 continue
             }
 
-            // Pairwise sibling confusion delta
-            let delta_confusion: f64 = 0.0
-            for b_id in bundle {
-                for s_id in selected_ids {
-                    if sim_cache.get_cloned_str("${b_id}|${s_id}") is .Some(exc) {
-                        delta_confusion += exc
-                    }
+            // 2. Word-Aspect Facility-Location gain (pure flat array scan!)
+            let delta_aspect_w: f64 = 0.0
+            for a_idx in 0u64..n_aspects {
+                let prev_a = best_aspect_cov[a_idx]
+                let new_a = prev_a
+                for bi in 0u64..bundle_p.len() {
+                    let cov = aspect_scores[bundle_p[bi] * n_aspects + a_idx]
+                    if cov > new_a { new_a = cov }
                 }
-            }
-            for bi in 0u64..bundle.len() {
-                let bj: u64 = bi + 1
-                while bj < bundle.len() {
-                    if sim_cache.get_cloned_str("${bundle[bi]}|${bundle[bj]}") is .Some(exc) {
-                        delta_confusion += exc
-                    }
-                    bj += 1
+                if new_a > prev_a {
+                    delta_aspect_w += aspects[a_idx].weight * (new_a - prev_a)
                 }
             }
 
-            // Shannon decision entropy on trial set
-            let trial_ids: Vec<str> = selected_ids.clone()
-            for b_id in bundle { trial_ids.push(b_id.clone()) }
-            let trial_entropy = shannon_decision_entropy(
-                trial_ids.view_of(),
-                base_utility,
+            // 3. Pairwise sibling confusion delta (O(1) flat matrix index!)
+            let delta_confusion: f64 = 0.0
+            for bi in 0u64..bundle_p.len() {
+                let b_row = bundle_p[bi] * pool_n
+                for si in 0u64..selected_p.len() {
+                    delta_confusion += sim_matrix[b_row + selected_p[si]]
+                }
+            }
+            for bi in 0u64..bundle_p.len() {
+                let b_row = bundle_p[bi] * pool_n
+                let bj: u64 = bi + 1u64
+                while bj < bundle_p.len() {
+                    delta_confusion += sim_matrix[b_row + bundle_p[bj]]
+                    bj += 1u64
+                }
+            }
+
+            // 4. Zero-allocation Shannon decision entropy on trial set
+            let trial_entropy = shannon_decision_entropy_indexed(
+                selected_p.view_of(),
+                bundle_p.view_of(),
+                pool_u.view_of(),
                 opt.config.entropy_temperature,
             )
             let excess_entropy = std.f64.max(trial_entropy - 1.25, 0.0)
@@ -669,9 +764,8 @@ pub fn GoldilocksOptimizer.select_with_aligner(
             let new_primary_utility = current_primary_utility + primary_u
             let new_confusion = current_confusion + delta_confusion
             let new_primary_count = current_primary_count + 1
-            let new_prereq_count = current_prereq_count + (bundle.len() - 1)
+            let new_prereq_count = current_prereq_count + (bundle_p.len() - 1)
             let new_tokens = used_tokens + bundle_tokens
-            let max_tok_f: f64 = if budget.max_tool_tokens > 0 { budget.max_tool_tokens.to_f64() } else { 1.0 }
             let token_ratio = new_tokens.to_f64() / max_tok_f
 
             let trial_obj = new_primary_utility
@@ -683,7 +777,7 @@ pub fn GoldilocksOptimizer.select_with_aligner(
                 - opt.config.eta_token_tax * token_ratio
 
             let delta_f = trial_obj - current_obj
-            let greedy_score: f64 = if selected_ids.is_empty() {
+            let greedy_score: f64 = if selected_p.is_empty() {
                 delta_f
             } else {
                 let norm_cost = std.f64.max(bundle_tokens.to_f64() / 50.0, 0.5)
@@ -695,9 +789,9 @@ pub fn GoldilocksOptimizer.select_with_aligner(
                 .Some(best) => greedy_score > best.greedy_score,
             }
             if is_better {
-                best_bundle = .Some(BundleCandidate {
-                    primary_id: cand_id.clone(),
-                    bundle: move bundle,
+                best_bundle = .Some(BundleCandidateIdx {
+                    primary_p: cp,
+                    bundle_p: move bundle_p,
                     delta_f,
                     greedy_score,
                     delta_clause_sum,
@@ -717,42 +811,48 @@ pub fn GoldilocksOptimizer.select_with_aligner(
             break
         }
 
-        if selected_ids.len() >= budget.min_tools && chosen.delta_f <= opt.config.stop_threshold {
+        if selected_p.len() >= budget.min_tools && chosen.delta_f <= opt.config.stop_threshold {
             stop_reason = StopReason.MarginalGainThreshold
             break
         }
 
         // Commit winning bundle
-        let bundle_len = chosen.bundle.len()
-        if bundle_len > 1 {
-            execution_chains.push(chosen.bundle.clone())
+        let bundle_len = chosen.bundle_p.len()
+        if bundle_len > 1u64 {
+            let chain: Vec<str> = Vec.with_capacity(bundle_len)
+            for bi in 0u64..bundle_len {
+                chain.push(active_pool[chosen.bundle_p[bi]].clone())
+            }
+            execution_chains.push(move chain)
         }
-        for b_id in chosen.bundle {
-            if selected_set.insert(b_id.clone()) {
-                selected_ids.push(b_id.clone())
-                let role = if b_id == chosen.primary_id { ToolRole.Primary } else { ToolRole.Prerequisite }
-                roles.insert(b_id.clone(), role)
-                marginal_gains.insert(b_id.clone(), chosen.delta_f / bundle_len.to_f64())
+        let per_gain = chosen.delta_f / bundle_len.to_f64()
+        for bi in 0u64..bundle_len {
+            let bp = chosen.bundle_p[bi]
+            if !selected_mask[bp] {
+                selected_mask[bp] = true
+                selected_p.push(bp)
+                let role = if bp == chosen.primary_p { ToolRole.Primary } else { ToolRole.Prerequisite }
+                selected_roles.push(role)
+                selected_gains.push(per_gain)
             }
         }
-        for c_idx in 0u64..clause_maps.len() {
-            for b_id in chosen.bundle {
-                if clause_maps[c_idx].get_cloned_str(b_id) is .Some(sc) && sc > best_clause_cov[c_idx] {
-                    best_clause_cov[c_idx] = sc
-                }
+        for c_idx in 0u64..n_clauses_u {
+            let row_off = c_idx * pool_n
+            for bi in 0u64..bundle_len {
+                let sc = clause_scores[row_off + chosen.bundle_p[bi]]
+                if sc > best_clause_cov[c_idx] { best_clause_cov[c_idx] = sc }
             }
         }
-        for a_idx in 0u64..aspects.len() {
-            for b_id in chosen.bundle {
-                if aspect_cov_cache.get_view_str(b_id) is .Some(cv) && cv[a_idx] > best_aspect_cov[a_idx] {
-                    best_aspect_cov[a_idx] = cv[a_idx]
-                }
+        for a_idx in 0u64..n_aspects {
+            for bi in 0u64..bundle_len {
+                let cov = aspect_scores[chosen.bundle_p[bi] * n_aspects + a_idx]
+                if cov > best_aspect_cov[a_idx] { best_aspect_cov[a_idx] = cov }
             }
         }
 
         current_clause_sum += chosen.delta_clause_sum
         current_aspect_weighted += chosen.delta_aspect_w
-        current_primary_utility += base_utility.get_cloned_str(chosen.primary_id) ?? 0.0
+        current_primary_utility += pool_u[chosen.primary_p]
         current_primary_count += 1
         current_prereq_count += bundle_len - 1
         current_confusion += chosen.delta_confusion
@@ -760,29 +860,30 @@ pub fn GoldilocksOptimizer.select_with_aligner(
         current_obj += chosen.delta_f
     }
 
-    // Build SelectedTool list & final metrics
-    let selected: Vec<SelectedTool> = Vec.with_capacity(selected_ids.len())
+    // Build SelectedTool list & final metrics (only for winning |S*| ≈ 2-4 tools!)
+    let selected: Vec<SelectedTool> = Vec.with_capacity(selected_p.len())
     let total_verbose_tokens: u64 = 0
-    for id in selected_ids {
-        let role = roles.get_cloned_str(id) ?? ToolRole.Primary
-        let u = base_utility.get_cloned_str(id) ?? 0.0
-        let mg = marginal_gains.get_cloned_str(id) ?? 0.0
-        let est = token_costs.get_cloned_str(id) ?? 40
-        total_verbose_tokens += verbose_costs.get_cloned_str(id) ?? est
+    for si in 0u64..selected_p.len() {
+        let p = selected_p[si]
+        let id = active_pool[p]
+        let est = pool_tok[p]
+        total_verbose_tokens += pool_vtok[p]
         let feas = feasibility_map.get_cloned_str(id) ?? Feasibility.Ready
         selected.push(SelectedTool {
             tool_id: id.clone(),
-            role,
-            base_utility: u,
-            marginal_gain: mg,
+            role: selected_roles[si],
+            base_utility: pool_u[p],
+            marginal_gain: selected_gains[si],
             estimated_tokens: est,
             feasibility: move feas,
         })
     }
 
-    let final_entropy = shannon_decision_entropy(
-        selected_ids.view_of(),
-        base_utility,
+    let empty_u64: [u64] = []
+    let final_entropy = shannon_decision_entropy_indexed(
+        selected_p.view_of(),
+        empty_u64,
+        pool_u.view_of(),
         opt.config.entropy_temperature,
     )
     let final_cov = 0.78 * (current_clause_sum / n_clauses) + 0.22 * (current_aspect_weighted / total_aspect_weight)
@@ -796,7 +897,7 @@ pub fn GoldilocksOptimizer.select_with_aligner(
         selected: move selected,
         execution_chains: move execution_chains,
         metrics: SelectionMetrics {
-            total_selected: selected_ids.len(),
+            total_selected: selected_p.len(),
             primary_count: current_primary_count,
             prerequisite_count: current_prereq_count,
             blocked_by_logic,

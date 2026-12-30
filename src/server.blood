@@ -29,6 +29,7 @@ pub struct RouterState {
     pub prefetch: SpeculativePrefetchCache
     pub pending_prefetch_jobs: Vec<PrefetchJob>
     pub telemetry: OtlpTraceCollector
+    pub data_dir: Option<str>
     pub requests_served: u64
     pub quarantined_rejections: u64
     pub session_counter: u64
@@ -48,9 +49,17 @@ pub fn RouterState.new(
         prefetch: SpeculativePrefetchCache.default_cache(),
         pending_prefetch_jobs: [],
         telemetry: OtlpTraceCollector.new("bloodytools-router"),
+        data_dir: .None,
         requests_served: 0,
         quarantined_rejections: 0,
         session_counter: 0,
+    }
+}
+
+priv fn auto_persist_if_configured(state: RouterState) needs { std.sys.Fs } {
+    if state.data_dir is .Some(dir) {
+        let store = LedgerStore.new(dir)
+        let _ = try store.save_router_state(state)
     }
 }
 
@@ -202,12 +211,12 @@ pub fn write_http_reply(fd: std.os.Fd, reply: HttpReply) needs { std.sys.Net } {
     let _ = try std.sys.Net.send(fd, out.view_of())
 }
 
-/// Core request router handling CORS, MCP Streamable HTTP (`POST /mcp`), and all 17 REST endpoints.
+/// Core request router handling CORS, MCP Streamable HTTP (`POST /mcp`), and all 18 REST endpoints.
 pub fn route_http_request(
     mut state: RouterState,
     req: ParsedHttpRequest,
     dispatch: ToolCallRequest -> Result<JsonValue, LatticeError>,
-) -> HttpReply needs { std.sys.Net } {
+) -> HttpReply needs { std.sys.Net, std.sys.Fs } {
     if req.method == "OPTIONS" {
         return HttpReply {
             status: 204u16,
@@ -243,13 +252,19 @@ pub fn route_http_request(
         return handle_rest_plan(mut state, req.body)
     }
     if req.method == "POST" && req.path == "/v1/call" {
-        return handle_rest_call(mut state, req.body, dispatch)
+        let rep = handle_rest_call(mut state, req.body, dispatch)
+        auto_persist_if_configured(state)
+        return rep
     }
     if req.method == "POST" && req.path == "/v1/skills/hydrate" {
-        return handle_rest_hydrate_skill(mut state, req.body)
+        let rep = handle_rest_hydrate_skill(mut state, req.body)
+        auto_persist_if_configured(state)
+        return rep
     }
     if req.method == "POST" && req.path == "/v1/feedback" {
-        return handle_rest_feedback(mut state, req.body)
+        let rep = handle_rest_feedback(mut state, req.body)
+        auto_persist_if_configured(state)
+        return rep
     }
     if req.method == "GET" && req.path == "/v1/state" {
         return HttpReply {
@@ -259,8 +274,20 @@ pub fn route_http_request(
     }
     if req.method == "POST" && req.path == "/v1/state" {
         return match try state.lattice.import_learned_state_json(req.body) {
-            .Ok(_) => HttpReply { status: 200u16, reason: "OK", extra_headers: [], body: "{\"status\":\"restored\"}" },
+            .Ok(_) => {
+                auto_persist_if_configured(state)
+                HttpReply { status: 200u16, reason: "OK", extra_headers: [], body: "{\"status\":\"restored\"}" }
+            },
             .Err(e) => HttpReply { status: 400u16, reason: "Bad Request", extra_headers: [], body: json_error(e.message()) },
+        }
+    }
+    if req.method == "POST" && req.path == "/v1/state/flush" {
+        return match state.data_dir {
+            .Some(dir) => match try LedgerStore.new(dir).save_router_state(state) {
+                .Ok(_) => HttpReply { status: 200u16, reason: "OK", extra_headers: [], body: "{\"status\":\"flushed\"}" },
+                .Err(e) => HttpReply { status: 500u16, reason: "Internal Server Error", extra_headers: [], body: json_error(e.message()) },
+            },
+            .None => HttpReply { status: 400u16, reason: "Bad Request", extra_headers: [], body: json_error("router started without --data-dir persistence") },
         }
     }
     if req.method == "GET" && req.path == "/v1/audit" {
@@ -283,10 +310,14 @@ pub fn route_http_request(
         }
     }
     if req.method == "POST" && req.path == "/v1/approvals/approve" {
-        return handle_rest_approve(mut state, req.body)
+        let rep = handle_rest_approve(mut state, req.body)
+        auto_persist_if_configured(state)
+        return rep
     }
     if req.method == "POST" && req.path == "/v1/approvals/deny" {
-        return handle_rest_deny_approval(mut state, req.body)
+        let rep = handle_rest_deny_approval(mut state, req.body)
+        auto_persist_if_configured(state)
+        return rep
     }
     if req.method == "GET" && req.path == "/v1/traces" {
         return HttpReply {
@@ -342,7 +373,7 @@ priv fn handle_connection_shared(
     move conn: std.os.Fd,
     shared: view std.sync.Shared<std.sync.Mutex<RouterState>>,
     pf_sink: std.sync.Sink<PrefetchJob>,
-) needs { std.sys.Net, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
     // Parse HTTP headers & body OUTSIDE the mutex so slow clients never stall other workers.
     if read_http_request(conn) is .Some(req) {
         let (reply, jobs): (HttpReply, Vec<PrefetchJob>) = std.sync.Shared.with_mutex(shared) { mut st =>
@@ -398,7 +429,7 @@ priv fn run_http_worker(
     move rx: std.sync.Receiver<std.os.Fd>,
     move shared: std.sync.Shared<std.sync.Mutex<RouterState>>,
     move pf_sink: std.sync.Sink<PrefetchJob>,
-) needs { std.sys.Net, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
     defer std.sync.Receiver.release(move rx)
     defer std.sync.Shared.release_mutex(move shared)
     defer std.sync.Sink.release(move pf_sink)
@@ -414,7 +445,7 @@ pub fn serve_concurrent_requests(
     move state: RouterState,
     max_requests: u64,
     worker_count: u64,
-) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
     let dummy_ch: std.sync.Channel<str> = std.sync.Channel.new(1u64)
     defer std.sync.Channel.release(move dummy_ch)
     std.sync.Channel.close(dummy_ch)
@@ -431,7 +462,7 @@ pub fn serve_concurrent_requests_notified(
     max_requests: u64,
     worker_count: u64,
     prefetch_notify: std.sync.Sink<str>,
-) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
     let n_workers = std.num.clamp(worker_count, 2u64, 16u64)
     let shared = std.sync.Shared.new_mutex(move state)
     defer std.sync.Shared.release_mutex(move shared)
@@ -518,7 +549,7 @@ pub fn serve_n_requests(
     move listener: std.os.Fd,
     mut state: RouterState,
     max_requests: u64,
-) needs { std.sys.Net, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
     for _ in 0u64..max_requests {
         let .Some(conn) = (try std.sys.Net.accept(listener)).ok() else { break }
         if read_http_request(conn) is .Some(req) {
@@ -534,7 +565,7 @@ pub fn serve_n_requests(
 pub fn serve_forever(
     bind_addr: str,
     move state: RouterState,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { LatticeError } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { LatticeError } {
     let addr = parse_socket_addr_loose(bind_addr)?
     let listener = match try std.sys.Net.listen(addr, std.sys.ListenOptions {}) {
         .Ok(fd) => fd,
@@ -564,6 +595,10 @@ pub fn build_health_json(state: RouterState) -> JsonValue {
     m.insert("audit_entries", JsonValue.Int(state.audit.len().to_i64()))
     m.insert("audit_chain_valid", JsonValue.Bool((try state.audit.verify_chain()).is_ok()))
     m.insert("audit_head_hash", JsonValue.Str(state.audit.head_hash()))
+    m.insert("persisted", JsonValue.Bool(state.data_dir.is_some()))
+    if state.data_dir is .Some(dir) {
+        m.insert("data_dir", JsonValue.Str(dir.clone()))
+    }
     JsonValue.Object(move m)
 }
 

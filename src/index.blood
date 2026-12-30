@@ -282,6 +282,7 @@ pub struct AntiPhrase {
 pub struct IndexedTool {
     pub id: str
     pub r#namespace: str
+    pub action_verb: Option<str>
     pub weighted_tf: Map<str, f64>
     pub anti_phrases: Vec<AntiPhrase>
     pub doc_len: f64
@@ -478,6 +479,7 @@ pub fn HybridToolIndex.build(
         indexed.push(IndexedTool {
             id: tool.id.clone(),
             r#namespace: tool.r#namespace.clone(),
+            action_verb: extract_action_verb(tool.id),
             weighted_tf: move weighted_tf,
             anti_phrases: move anti_phrases,
             doc_len,
@@ -551,11 +553,9 @@ pub fn HybridToolIndex.extract_query_aspects(idx: HybridToolIndex, query: str) -
     aspects
 }
 
-/// Computes how strongly `tool_id` covers a specific query aspect in `[0, 1]`.
-pub fn HybridToolIndex.aspect_coverage(idx: HybridToolIndex, tool_id: str, aspect: str) -> f64 {
-    let .Some(slot) = idx.id_to_idx.get_view_str(tool_id) else {
-        return 0.0
-    }
+/// Fast slot-indexed aspect coverage in `[0, 1]` (zero map lookup).
+pub fn HybridToolIndex.aspect_coverage_slot(idx: HybridToolIndex, slot: u64, aspect: str) -> f64 {
+    if slot >= idx.tools.len() { return 0.0 }
     let entry = idx.tools[slot]
     if entry.weighted_tf.get_view_str(aspect) is .Some(tf) {
         return std.f64.clamp(tf / (tf + 1.5), 0.0, 1.0)
@@ -572,26 +572,48 @@ pub fn HybridToolIndex.aspect_coverage(idx: HybridToolIndex, tool_id: str, aspec
     0.0
 }
 
-/// Pairwise sibling confusion similarity in `[0, 1]` between two tools.
-pub fn HybridToolIndex.tool_similarity(idx: HybridToolIndex, id_a: str, id_b: str) -> f64 {
-    let .Some(ia) = idx.id_to_idx.get_view_str(id_a) else { return 0.0 }
-    let .Some(ib) = idx.id_to_idx.get_view_str(id_b) else { return 0.0 }
+/// Computes how strongly `tool_id` covers a specific query aspect in `[0, 1]`.
+pub fn HybridToolIndex.aspect_coverage(idx: HybridToolIndex, tool_id: str, aspect: str) -> f64 {
+    let .Some(slot) = idx.id_to_idx.get_view_str(tool_id) else {
+        return 0.0
+    }
+    idx.aspect_coverage_slot(slot, aspect)
+}
+
+/// Fast SIMD `f32x8` slot-indexed pairwise sibling confusion similarity in `[0, 1]`.
+/// Uses precomputed `action_verb`, smaller-set Jaccard, and direct `embedding_slab` access (zero map lookups / string splits).
+pub fn HybridToolIndex.tool_similarity_slots(idx: HybridToolIndex, ia: u64, ib: u64) -> f64 {
+    let n = idx.tools.len()
+    if ia >= n || ib >= n { return 0.0 }
     let a = idx.tools[ia]
     let b = idx.tools[ib]
-    let cos: f64 = std.f64.max(cosine_similarity(a.tdwa_embedding.view_of(), b.tdwa_embedding.view_of()), 0.0)
+    let dim = idx.embed_dim
+    let slab: [f32] = idx.embedding_slab.view_of()
+    let off_a = ia * dim
+    let off_b = ib * dim
+    let cos: f64 = if dim > 0u64 && off_a + dim <= slab.len() && off_b + dim <= slab.len() {
+        std.f64.max(cosine_similarity_f32_slab(slab[off_a..off_a + dim], slab, off_b, dim), 0.0)
+    } else {
+        std.f64.max(cosine_similarity(a.tdwa_embedding.view_of(), b.tdwa_embedding.view_of()), 0.0)
+    }
 
     let inter: u64 = 0
-    let a_items: [str] = a.term_set.items_view()
-    for i in 0u64..a_items.len() {
-        if b.term_set.contains(a_items[i]) { inter += 1 }
+    if a.term_set.len() <= b.term_set.len() {
+        let a_items: [str] = a.term_set.items_view()
+        for i in 0u64..a_items.len() {
+            if b.term_set.contains(a_items[i]) { inter += 1 }
+        }
+    } else {
+        let b_items: [str] = b.term_set.items_view()
+        for i in 0u64..b_items.len() {
+            if a.term_set.contains(b_items[i]) { inter += 1 }
+        }
     }
     let union_n: u64 = a.term_set.len() + b.term_set.len() - inter
     let jaccard: f64 = if union_n > 0 { inter.to_f64() / union_n.to_f64() } else { 0.0 }
     let raw_sim: f64 = std.f64.clamp(0.55 * cos + 0.45 * jaccard, 0.0, 1.0)
 
-    let verb_a = extract_action_verb(a.id)
-    let verb_b = extract_action_verb(b.id)
-    let same_verb = match (verb_a, verb_b) {
+    let same_verb = match (a.action_verb, b.action_verb) {
         (.Some(va), .Some(vb)) => va == vb,
         _ => false,
     }
@@ -600,6 +622,13 @@ pub fn HybridToolIndex.tool_similarity(idx: HybridToolIndex, id_a: str, id_b: st
     } else {
         raw_sim
     }
+}
+
+/// Pairwise sibling confusion similarity in `[0, 1]` between two tools.
+pub fn HybridToolIndex.tool_similarity(idx: HybridToolIndex, id_a: str, id_b: str) -> f64 {
+    let .Some(ia) = idx.id_to_idx.get_view_str(id_a) else { return 0.0 }
+    let .Some(ib) = idx.id_to_idx.get_view_str(id_b) else { return 0.0 }
+    idx.tool_similarity_slots(ia, ib)
 }
 
 /// Scores a restricted candidate subset against a single intent clause (powers Clause FL).
@@ -740,11 +769,18 @@ pub fn HybridToolIndex.score_top_candidates(
     let lex_conf: f64 = if max_bm25 > 1e-9 { max_bm25 / (max_bm25 + 4.0) } else { 0.0 }
     let alpha_eff: f64 = idx.weights.bm25_alpha * lex_conf
 
-    // Zero-string-clone lightweight `Copy` slot scoring over contiguous f32 SIMD slab!
-    let slots: Vec<SlotScore> = Vec.with_capacity(n_tools)
+    // O(N) fixed-capacity top-K selection over contiguous f32 SIMD slab (zero full sort,
+    // zero String clones, and early skip of anti-pattern scoring below the K-th cutoff!).
+    let cap_k = std.num.min(limit, n_tools)
+    if cap_k == 0u64 { return [] }
+    let top: Vec<SlotScore> = Vec.with_capacity(cap_k)
     let q_f32_view: [f32] = q_f32.view_of()
     let inv_max_bm25: f64 = if max_bm25 > 1e-9 { 1.0 / max_bm25 } else { 0.0 }
     let one_minus_alpha: f64 = 1.0 - alpha_eff
+    let full = false
+    let min_thresh: f32 = -1.0f32
+    let min_slot: u64 = std.u64.MAX
+
     for slot in 0u64..n_tools {
         let bm25_norm: f64 = raw_bm25[slot] * inv_max_bm25
         let sem_sim: f64 = std.f64.max(
@@ -752,42 +788,70 @@ pub fn HybridToolIndex.score_top_candidates(
             0.0,
         )
         let base: f64 = alpha_eff * bm25_norm + one_minus_alpha * sem_sim
+        let base_f32: f32 = base.to_f32()
+        // Anti-pattern penalty can only reduce `final_score <= base`; skip immediately if below cutoff!
+        if full && (base_f32 < min_thresh || (base_f32 == min_thresh && slot > min_slot)) {
+            continue
+        }
         let anti_penalty: f64 = if base > 0.05 && !idx.tools[slot].anti_phrases.is_empty() {
             compute_anti_penalty(q_terms.view_of(), q_vec.view_of(), idx.tools[slot], idx)
         } else {
             0.0
         }
-        let final_score: f64 = std.f64.max(
+        let final_f32: f32 = std.f64.max(
             base * (1.0 - 0.62 * anti_penalty) - idx.weights.anti_pattern_lambda * 0.38 * anti_penalty,
             0.0,
-        )
-        slots.push(SlotScore {
+        ).to_f32()
+        if full && (final_f32 < min_thresh || (final_f32 == min_thresh && slot > min_slot)) {
+            continue
+        }
+
+        let cand = SlotScore {
             slot,
             bm25_norm: bm25_norm.to_f32(),
             sem_sim: sem_sim.to_f32(),
             anti_penalty: anti_penalty.to_f32(),
-            final_score: final_score.to_f32(),
-        })
-    }
-
-    // Sort compact 24-byte `Copy` slots (zero String clones!), then materialize ONLY top `limit`.
-    slots.sort_by { a, b =>
-        if a.final_score > b.final_score {
-            Ordering.Less
-        } else if a.final_score < b.final_score {
-            Ordering.Greater
-        } else if a.slot < b.slot {
-            Ordering.Less
-        } else if a.slot > b.slot {
-            Ordering.Greater
+            final_score: final_f32,
+        }
+        if !full {
+            top.push(cand)
+            let pos = top.len() - 1u64
+            while pos > 0u64 {
+                let prev = top[pos - 1u64]
+                if cand.final_score > prev.final_score || (cand.final_score == prev.final_score && cand.slot < prev.slot) {
+                    top[pos] = prev
+                    top[pos - 1u64] = cand
+                    pos -= 1u64
+                } else {
+                    break
+                }
+            }
+            if top.len() == cap_k {
+                full = true
+                min_thresh = top[cap_k - 1u64].final_score
+                min_slot = top[cap_k - 1u64].slot
+            }
         } else {
-            Ordering.Equal
+            let pos = cap_k - 1u64
+            top[pos] = cand
+            while pos > 0u64 {
+                let prev = top[pos - 1u64]
+                if cand.final_score > prev.final_score || (cand.final_score == prev.final_score && cand.slot < prev.slot) {
+                    top[pos] = prev
+                    top[pos - 1u64] = cand
+                    pos -= 1u64
+                } else {
+                    break
+                }
+            }
+            min_thresh = top[cap_k - 1u64].final_score
+            min_slot = top[cap_k - 1u64].slot
         }
     }
-    let out_n = std.num.min(limit, slots.len())
-    let scored: Vec<RelevanceBreakdown> = Vec.with_capacity(out_n)
-    for k in 0u64..out_n {
-        let s = slots[k]
+
+    let scored: Vec<RelevanceBreakdown> = Vec.with_capacity(top.len())
+    for k in 0u64..top.len() {
+        let s = top[k]
         scored.push(RelevanceBreakdown {
             tool_id: idx.tools[s.slot].id.clone(),
             bm25_norm: s.bm25_norm.to_f64(),

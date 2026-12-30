@@ -334,6 +334,95 @@ pub fn ApprovalStore.list_json(store: ApprovalStore) -> JsonValue {
     JsonValue.Object(move m)
 }
 
+/// Serializes the complete `ApprovalStore` (including `token_hash` for approved tickets so
+/// single-use tokens survive daemon restarts while preserving exact replay & parameter-swap protection).
+pub fn ApprovalStore.to_snapshot_json(store: ApprovalStore) -> JsonValue {
+    let items: Vec<JsonValue> = Vec.with_capacity(store.tickets.len())
+    for i in 0u64..store.tickets.len() {
+        if store.tickets.value_view_at(i) is .Some(t) {
+            let m: Map<str, JsonValue> = Map.new()
+            m.insert("ticket_id", JsonValue.Str(t.ticket_id.clone()))
+            m.insert("tool_id", JsonValue.Str(t.tool_id.clone()))
+            m.insert("args_hash", JsonValue.Str(t.args_hash.clone()))
+            m.insert("rule", JsonValue.Str(t.rule.clone()))
+            m.insert("reason", JsonValue.Str(t.reason.clone()))
+            m.insert("status", JsonValue.Str(t.status.label()))
+            match t.status {
+                .Approved { approver, token_hash } => {
+                    m.insert("approver", JsonValue.Str(approver.clone()))
+                    m.insert("token_hash", JsonValue.Str(token_hash.clone()))
+                },
+                .Consumed { approver } => {
+                    m.insert("approver", JsonValue.Str(approver.clone()))
+                },
+                .Denied { approver, reason } => {
+                    m.insert("approver", JsonValue.Str(approver.clone()))
+                    m.insert("deny_reason", JsonValue.Str(reason.clone()))
+                },
+                .Pending => (),
+            }
+            items.push(JsonValue.Object(move m))
+        }
+    }
+    let root: Map<str, JsonValue> = Map.new()
+    root.insert("schema_version", JsonValue.Int(1))
+    root.insert("next_seq", JsonValue.Int(store.next_seq.to_i64()))
+    root.insert("tickets", JsonValue.Array(move items))
+    JsonValue.Object(move root)
+}
+
+/// Restores an `ApprovalStore` from a canonical JSON snapshot.
+pub fn ApprovalStore.from_snapshot_json(val: JsonValue) -> ApprovalStore fails { LatticeError } {
+    let .Some(root) = val.as_object_view() else {
+        fail LatticeError.InvalidConfig { message: "approvals snapshot must be a JSON object" }
+    }
+    let store = ApprovalStore.new()
+    if root.get_view_str("next_seq") is .Some(nv) && nv.as_i64() is .Some(n) && n >= 0 {
+        store.next_seq = n.to_u64()
+    }
+    if root.get_view_str("tickets") is .Some(tv) && tv.as_array_view() is .Some(arr) {
+        for item in arr {
+            let .Some(obj) = item.as_object_view() else { continue }
+            let .Some(tid_v) = obj.get_view_str("ticket_id") else { continue }
+            let .Some(ticket_id) = tid_v.as_str() else { continue }
+            let .Some(tool_v) = obj.get_view_str("tool_id") else { continue }
+            let .Some(tool_id) = tool_v.as_str() else { continue }
+            let .Some(ah_v) = obj.get_view_str("args_hash") else { continue }
+            let .Some(args_hash) = ah_v.as_str() else { continue }
+            let rule: str = if obj.get_view_str("rule") is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { "policy" }
+            let reason: str = if obj.get_view_str("reason") is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { "" }
+            let st_lbl: str = if obj.get_view_str("status") is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { "pending" }
+            let approver: str = if obj.get_view_str("approver") is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { "" }
+
+            let status = if st_lbl == "approved" {
+                let th: str = if obj.get_view_str("token_hash") is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { "" }
+                if !th.is_empty() {
+                    store.token_hash_to_ticket.insert(th.clone(), ticket_id.clone())
+                }
+                ApprovalStatus.Approved { approver: move approver, token_hash: move th }
+            } else if st_lbl == "consumed" {
+                ApprovalStatus.Consumed { approver: move approver }
+            } else if st_lbl == "denied" {
+                let dr: str = if obj.get_view_str("deny_reason") is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { "" }
+                ApprovalStatus.Denied { approver: move approver, reason: move dr }
+            } else {
+                ApprovalStatus.Pending
+            }
+
+            let ticket = ApprovalTicket {
+                ticket_id: ticket_id.clone(),
+                tool_id: move tool_id,
+                args_hash: move args_hash,
+                rule: move rule,
+                reason: move reason,
+                status: move status,
+            }
+            store.tickets.insert(move ticket_id, move ticket)
+        }
+    }
+    store
+}
+
 test "approval store blocks parameter-swap and replay and linear token enforces single use" {
     let store = ApprovalStore.new()
     let args: Map<str, JsonValue> = Map.new()

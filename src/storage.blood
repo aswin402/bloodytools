@@ -1,0 +1,236 @@
+namespace bloodytools
+
+// Crash-Safe Atomic Disk Persistence Ledger (`--data-dir`).
+// Zero external dependencies — built directly on Blood `std.sys.Fs.write_atomic`
+// (exclusive `O_EXCL` sibling temp file + atomic rename, never following symlinks).
+//
+// Directory layout under `<root_dir>`:
+//   state.json     - Learned state (`OnlineToolAligner`, `ToolTransitionGraph`),
+//                    `WorldState` predicates, and router counters
+//   approvals.json - Persistent HITL `ApprovalStore` (single-use token hashes & states)
+//   audit.jsonl    - Tamper-evident SHA-256 hash-chained audit log (verified on load!)
+
+pub struct LedgerStore {
+    pub root_dir: str
+}
+
+@derive(Copy, Eq)
+pub struct LedgerLoadReport {
+    pub restored_state: bool
+    pub restored_approvals: bool
+    pub verified_audit_entries: u64
+}
+
+pub fn LedgerStore.new(root_dir: str) -> LedgerStore {
+    LedgerStore { root_dir: root_dir.clone() }
+}
+
+pub fn LedgerStore.state_path(store: LedgerStore) -> str {
+    std.path.join(store.root_dir, "state.json")
+}
+
+pub fn LedgerStore.approvals_path(store: LedgerStore) -> str {
+    std.path.join(store.root_dir, "approvals.json")
+}
+
+pub fn LedgerStore.audit_path(store: LedgerStore) -> str {
+    std.path.join(store.root_dir, "audit.jsonl")
+}
+
+priv fn write_atomic_str(path: str, text: str) needs { std.sys.Fs } fails { LatticeError } {
+    let bytes: [u8] = text
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        std.sys.IoError { .. } => fail LatticeError.ExecutionFailed {
+            tool_id: "storage",
+            message: "atomic write failed for '${path}'",
+        },
+    }
+}
+
+priv fn read_optional_text(path: str) -> Option<str> needs { std.sys.Fs } fails { LatticeError } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .None
+    }
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail LatticeError.ExecutionFailed {
+            tool_id: "storage",
+            message: "failed to read persisted file '${path}'",
+        },
+        std.Malformed { .. } => fail LatticeError.InvalidConfig {
+            message: "persisted file '${path}' contains invalid UTF-8",
+        },
+    }
+    .Some(move txt)
+}
+
+/// Atomically persists learned state, world predicates, approvals, and SHA-256 hash-chained audit log.
+pub fn LedgerStore.save_router_state(
+    store: LedgerStore,
+    state: RouterState,
+) needs { std.sys.Fs } fails { LatticeError } {
+    std.sys.Fs.make_dir_all(store.root_dir) catch {
+        std.sys.IoError { .. } => fail LatticeError.ExecutionFailed {
+            tool_id: "storage",
+            message: "failed to create data directory '${store.root_dir}'",
+        },
+    }
+
+    // 1. Learned state + world predicates + counters (`state.json`)
+    let root: Map<str, JsonValue> = Map.new()
+    root.insert("schema_version", JsonValue.Int(1))
+    root.insert("aligner", state.lattice.aligner.to_json_value())
+    root.insert("graph", state.lattice.graph.to_json_value())
+    let preds: Vec<JsonValue> = []
+    let pitems: [str] = state.world.predicates.items_view()
+    for i in 0u64..pitems.len() {
+        preds.push(JsonValue.Str(pitems[i].clone()))
+    }
+    root.insert("world_predicates", JsonValue.Array(move preds))
+    root.insert("requests_served", JsonValue.Int(state.requests_served.to_i64()))
+    root.insert("quarantined_rejections", JsonValue.Int(state.quarantined_rejections.to_i64()))
+    root.insert("session_counter", JsonValue.Int(state.session_counter.to_i64()))
+    write_atomic_str(store.state_path(), JsonValue.Object(move root).to_canonical_json())?
+
+    // 2. Cryptographic HITL ApprovalStore (`approvals.json`)
+    write_atomic_str(store.approvals_path(), state.approvals.to_snapshot_json().to_canonical_json())?
+
+    // 3. Tamper-evident SHA-256 hash-chained AuditLog (`audit.jsonl`)
+    write_atomic_str(store.audit_path(), state.audit.to_jsonl())?
+}
+
+/// Restores persisted state, approvals, and cryptographically verified audit ledger into `state`.
+/// Fails with `LatticeError.WireCommitmentDrift` if `audit.jsonl` was tampered with on disk!
+pub fn LedgerStore.load_into_router_state(
+    store: LedgerStore,
+    mut state: RouterState,
+) -> LedgerLoadReport needs { std.sys.Fs } fails { LatticeError } {
+    let restored_state = false
+    let restored_approvals = false
+    let verified_audit_entries: u64 = 0
+
+    // 1. Verify and reload hash-chained audit ledger FIRST (fail closed on tampering!)
+    if read_optional_text(store.audit_path())? is .Some(jsonl) {
+        let verified_log = AuditLog.verify_jsonl(jsonl)?
+        verified_audit_entries = verified_log.len()
+        state.audit = move verified_log
+    }
+
+    // 2. Restore learned state + world predicates + counters
+    if read_optional_text(store.state_path())? is .Some(state_txt) {
+        state.lattice.import_learned_state_json(state_txt)?
+        let parsed = parse_json(state_txt)?
+        if parsed.as_object_view() is .Some(obj) {
+            if obj.get_view_str("world_predicates") is .Some(pv) && pv.as_array_view() is .Some(arr) {
+                for item in arr {
+                    if item.as_str() is .Some(p) {
+                        let _ = state.world.predicates.insert(p.clone())
+                    }
+                }
+            }
+            if obj.get_view_str("requests_served") is .Some(v) && v.as_i64() is .Some(n) && n >= 0 {
+                state.requests_served = n.to_u64()
+            }
+            if obj.get_view_str("quarantined_rejections") is .Some(v) && v.as_i64() is .Some(n) && n >= 0 {
+                state.quarantined_rejections = n.to_u64()
+            }
+            if obj.get_view_str("session_counter") is .Some(v) && v.as_i64() is .Some(n) && n >= 0 {
+                state.session_counter = n.to_u64()
+            }
+        }
+        restored_state = true
+    }
+
+    // 3. Restore cryptographic HITL approval tickets & single-use token hashes
+    if read_optional_text(store.approvals_path())? is .Some(apr_txt) {
+        let parsed = parse_json(apr_txt)?
+        state.approvals = ApprovalStore.from_snapshot_json(parsed)?
+        restored_approvals = true
+    }
+
+    LedgerLoadReport {
+        restored_state,
+        restored_approvals,
+        verified_audit_entries,
+    }
+}
+
+test "atomic disk ledger survives restart and rejects tampered audit chains" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bt_ledger")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let store = LedgerStore.new(dir)
+
+        // Build and mutate initial RouterState
+        let lat = ToolLattice.new("/workspace").with_embedder(EmbedderKind.SemanticConcept)
+        let t_slack = ToolDescriptor.new(
+            "slack", "post_message", "1.0.0", "Send status update to a team Slack channel",
+            [ParamSpec.required_param("text", ParamType.Str, "Message")],
+            "Ok", ToolAnnotations.external_write(), ToolSource.Native,
+        )
+        let t_weather = ToolDescriptor.new(
+            "weather", "get_forecast", "1.0.0", "Fetch weather forecast for a city",
+            [ParamSpec.required_param("city", ParamType.Str, "City")],
+            "Weather", ToolAnnotations.external_read(), ToolSource.Native,
+        )
+        let _ = lat.register_tool(move t_slack)?
+        let _ = lat.register_tool(move t_weather)?
+        lat.record_selection_feedback("ping shiproom #releases", "slack.post_message", true, ["weather.get_forecast"])
+        lat.record_selection_feedback("ping shiproom #releases", "slack.post_message", true, ["weather.get_forecast"])
+        lat.graph.record_outcome(.Some("weather.get_forecast"), "slack.post_message", true)
+
+        let state = RouterState.new(move lat, SkillCatalog.new(), WorldState.new().with_predicates(["env:network", "skill:ops:loaded"]))
+        let args: Map<str, JsonValue> = Map.new()
+        args.insert("text", JsonValue.Str("v0.0.3 live"))
+        let ticket = state.approvals.request_approval("slack.post_message", args, "ask-slack", "external message")
+        let token = state.approvals.approve(ticket.ticket_id, "alice@acme.com")?
+        let _ = state.audit.record(AuditEventKind.ApprovalGranted { ticket_id: ticket.ticket_id.clone(), approver: "alice@acme.com" })
+        state.requests_served = 7u64
+        state.session_counter = 3u64
+
+        // Save atomically to disk
+        store.save_router_state(state)?
+
+        // Boot a completely fresh RouterState and restore from disk!
+        let lat2 = ToolLattice.new("/workspace").with_embedder(EmbedderKind.SemanticConcept)
+        let t_slack2 = ToolDescriptor.new(
+            "slack", "post_message", "1.0.0", "Send status update to a team Slack channel",
+            [ParamSpec.required_param("text", ParamType.Str, "Message")],
+            "Ok", ToolAnnotations.external_write(), ToolSource.Native,
+        )
+        let t_weather2 = ToolDescriptor.new(
+            "weather", "get_forecast", "1.0.0", "Fetch weather forecast for a city",
+            [ParamSpec.required_param("city", ParamType.Str, "City")],
+            "Weather", ToolAnnotations.external_read(), ToolSource.Native,
+        )
+        let _ = lat2.register_tool(move t_slack2)?
+        let _ = lat2.register_tool(move t_weather2)?
+        let state2 = RouterState.new(move lat2, SkillCatalog.new(), WorldState.new())
+
+        let rep = store.load_into_router_state(mut state2)?
+        assert rep.restored_state
+        assert rep.restored_approvals
+        assert rep.verified_audit_entries == 1u64
+        assert state2.requests_served == 7u64
+        assert state2.session_counter == 3u64
+        assert state2.world.has("skill:ops:loaded")
+
+        // Instant zero-retrain jargon recall after restart!
+        let plan = state2.lattice.plan_turn("ping shiproom #releases", state2.world, ContextBudget.slm_4k(), .None)?
+        assert plan.ready_frontier.ready_tool_ids.contains("slack.post_message")
+
+        // Persisted approval token works ONCE and still rejects replay after restart!
+        let rcpt = state2.approvals.verify_and_consume(token, "slack.post_message", args)?
+        assert rcpt.approver == "alice@acme.com"
+        assert (try state2.approvals.verify_and_consume(token, "slack.post_message", args)) is .Err(LatticeError.PolicyDenied { .. })
+
+        // Tamper 1 byte of audit.jsonl on disk -> MUST fail closed with WireCommitmentDrift!
+        let orig_audit = std.sys.Fs.read_text(store.audit_path())?
+        let tampered = orig_audit.replace("alice@acme.com", "mallory@evil.com")
+        write_atomic_str(store.audit_path(), tampered)?
+
+        let state3 = RouterState.new(ToolLattice.new("/workspace"), SkillCatalog.new(), WorldState.new())
+        assert (try store.load_into_router_state(mut state3)) is .Err(LatticeError.WireCommitmentDrift { .. })
+    }
+}

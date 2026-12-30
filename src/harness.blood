@@ -30,6 +30,7 @@ pub enum ApprovedCallOutcome {
 pub struct ToolLattice {
     pub registry: ToolRegistry
     pub index: Option<HybridToolIndex>
+    approved_cache: Vec<ToolDescriptor>
     pub embedder: EmbedderKind
     pub field_weights: FieldWeights
     pub optimizer: GoldilocksOptimizer
@@ -51,6 +52,7 @@ pub fn ToolLattice.new(workspace_root: str) -> ToolLattice {
     ToolLattice {
         registry: ToolRegistry.new(),
         index: .None,
+        approved_cache: [],
         embedder: EmbedderKind.SubwordHash,
         field_weights: FieldWeights.default_weights(),
         optimizer: GoldilocksOptimizer.default_optimizer(),
@@ -101,7 +103,9 @@ pub fn ToolLattice.register_tool(mut lat: ToolLattice, move tool: ToolDescriptor
 
 pub fn ToolLattice.rebuild_index(mut lat: ToolLattice) {
     let approved = lat.registry.approved_tools()
-    lat.index = .Some(HybridToolIndex.build(approved.view_of(), lat.embedder, lat.field_weights))
+    let idx = HybridToolIndex.build(approved.view_of(), lat.embedder, lat.field_weights)
+    lat.approved_cache = move approved
+    lat.index = .Some(move idx)
 }
 
 pub fn ToolLattice.start_session(
@@ -168,9 +172,14 @@ pub fn ToolLattice.plan_turn(
         fail LatticeError.InvalidConfig { message: "index failed to initialize" }
     }
 
-    let visible_tools: Vec<ToolDescriptor> = match filter {
-        .Some(f) => lat.registry.filtered(f),
-        .None => lat.registry.approved_tools(),
+    let use_cached = match filter {
+        .None => true,
+        .Some(f) => f.require_approved_pin
+            && !f.read_only_only
+            && f.allow_namespaces.is_none()
+            && f.deny_namespaces.is_empty()
+            && f.allow_ids.is_none()
+            && f.deny_ids.is_empty(),
     }
 
     let aligner_opt: Option<OnlineToolAligner> = if lat.aligner.is_empty() {
@@ -178,19 +187,39 @@ pub fn ToolLattice.plan_turn(
     } else {
         .Some(lat.aligner.clone())
     }
-    let working_set = lat.optimizer.select_with_aligner(
-        user_query,
-        visible_tools.view_of(),
-        index,
-        lat.embedder,
-        lat.graph,
-        world,
-        budget,
-        lat.prev_tool,
-        lat.prev_working_set,
-        aligner_opt,
-        false,
-    )
+    let working_set = if use_cached {
+        lat.optimizer.select_with_aligner(
+            user_query,
+            lat.approved_cache.view_of(),
+            index,
+            lat.embedder,
+            lat.graph,
+            world,
+            budget,
+            lat.prev_tool,
+            lat.prev_working_set,
+            aligner_opt,
+            false,
+        )
+    } else {
+        let visible_tools = match filter {
+            .Some(f) => lat.registry.filtered(f),
+            .None => lat.registry.approved_tools(),
+        }
+        lat.optimizer.select_with_aligner(
+            user_query,
+            visible_tools.view_of(),
+            index,
+            lat.embedder,
+            lat.graph,
+            world,
+            budget,
+            lat.prev_tool,
+            lat.prev_working_set,
+            aligner_opt,
+            false,
+        )
+    }
 
     let selected_descs: Vec<ToolDescriptor> = []
     let selected_map: Map<str, ToolDescriptor> = Map.new()

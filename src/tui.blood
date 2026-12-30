@@ -1,0 +1,289 @@
+namespace bloodytools
+
+// Interactive ANSI Terminal Working-Set Inspector (`bloodytools tui [N] [--once QUERY] [--no-color]`).
+// Zero external dependencies — built purely on `std.sys.Stdio` with live query planning,
+// Ready-Frontier vs Locked-Goal visualization, token savings bar, TSCG wire preview,
+// and interactive `:world`, `:budget`, `:embedder` controls.
+
+pub struct InspectorSession {
+    pub lattice: ToolLattice
+    pub world: WorldState
+    pub budget: ContextBudget
+    pub budget_label: str
+    pub dump_all_tokens: u64
+    pub use_color: bool
+}
+
+pub fn InspectorSession.new(catalog_size: u64, use_color: bool) -> InspectorSession {
+    let n = if catalog_size < 60u64 { 60u64 } else { catalog_size }
+    let lat = ToolLattice.new("/workspace").with_embedder(EmbedderKind.SemanticConcept)
+    let cat = build_realistic_catalog(n)
+    let dump_tok: u64 = 0
+    for t in move cat {
+        dump_tok += t.verbose_json_tokens()
+        let _ = try lat.register_tool(move t)
+    }
+    lat.graph.add_prior_edge("fs.edit_hashline", "shell.run_tests", 5.0)
+    lat.rebuild_index()
+    let world = WorldState.new().with_predicates(["env:network", "env:git_repo", "env:docker", "env:kubeconfig"])
+    InspectorSession {
+        lattice: move lat,
+        world: move world,
+        budget: ContextBudget.slm_8k(),
+        budget_label: "SLM-8K",
+        dump_all_tokens: dump_tok,
+        use_color,
+    }
+}
+
+priv fn tui_ansi(use_color: bool, code: str) -> str {
+    if use_color { "\x1b[${code}m" } else { "" }
+}
+
+priv fn tui_pad_r(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    "${s}${std.text.repeat(" ", width - s.len())}"
+}
+
+priv fn tui_pad_l(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    "${std.text.repeat(" ", width - s.len())}${s}"
+}
+
+priv fn tui_fmt2(x: f64) -> str {
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let scaled = std.f64.round(ax * 100.0).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let f_str = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    if neg { "-${whole}.${f_str}" } else { "${whole}.${f_str}" }
+}
+
+priv fn tui_embedder_label(emb: EmbedderKind) -> str {
+    match emb {
+        .SubwordHash => "SubwordHash (128-D)",
+        .SemanticConcept => "SemanticConcept (256-D)",
+    }
+}
+
+priv fn tui_savings_bar(compact_tok: u64, dump_tok: u64, width: u64) -> str {
+    let ratio: f64 = if dump_tok > 0u64 {
+        std.f64.clamp(compact_tok.to_f64() / dump_tok.to_f64(), 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let filled = std.num.clamp(std.f64.round(ratio * width.to_f64()).to_u64(), if compact_tok > 0u64 { 1u64 } else { 0u64 }, width)
+    let empty = width - filled
+    "[${std.text.repeat("#", filled)}${std.text.repeat("-", empty)}]"
+}
+
+/// Plans `query` on `sess` and renders a complete, self-contained terminal inspector panel.
+pub fn InspectorSession.render_query_frame(
+    mut sess: InspectorSession,
+    query: str,
+) -> str fails { LatticeError } {
+    let t0 = std.perf.now_ns()
+    let plan = sess.lattice.plan_turn(query, sess.world, sess.budget, .None)?
+    let lat_us = (std.perf.now_ns() - t0).to_f64() / 1_000.0
+
+    let c_rst = tui_ansi(sess.use_color, "0")
+    let c_bold = tui_ansi(sess.use_color, "1")
+    let c_dim = tui_ansi(sess.use_color, "2")
+    let c_red = tui_ansi(sess.use_color, "31;1")
+    let c_grn = tui_ansi(sess.use_color, "32;1")
+    let c_yel = tui_ansi(sess.use_color, "33;1")
+    let c_cyn = tui_ansi(sess.use_color, "36;1")
+
+    let ws = plan.working_set
+    let rf = plan.ready_frontier
+    let n_tools = sess.lattice.registry.approved_ids().len()
+    let saved_pct: f64 = if sess.dump_all_tokens > 0u64 {
+        (1.0 - (ws.metrics.total_compact_tokens.to_f64() / sess.dump_all_tokens.to_f64())) * 100.0
+    } else {
+        0.0
+    }
+    let kv_pct: f64 = match sess.lattice.session {
+        .Some(s) => s.kv_cache_hit_rate() * 100.0,
+        .None => 100.0,
+    }
+    let preds: Vec<str> = []
+    let pitems: [str] = sess.world.predicates.items_view()
+    for i in 0u64..pitems.len() { preds.push(pitems[i].clone()) }
+    preds.sort()
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("${c_red}+----------------------------------------------------------------------------------------------+${c_rst}\n")
+    out.push_str("${c_red}|${c_rst} ${c_bold}BLOODYTOOLS LIVE WORKING-SET INSPECTOR${c_rst}  ${c_dim}|${c_rst} ${c_cyn}${n_tools} tools${c_rst} | ${tui_embedder_label(sess.lattice.embedder)} | ${sess.budget_label}\n")
+    out.push_str("${c_red}+----------------------------------------------------------------------------------------------+${c_rst}\n")
+    out.push_str("  ${c_bold}Query   :${c_rst} ${query}\n")
+    out.push_str("  ${c_bold}World   :${c_rst} [${std.text.join(preds, ", ")}]\n")
+    out.push_str("  ${c_bold}Tokens  :${c_rst} ${tui_savings_bar(ws.metrics.total_compact_tokens, sess.dump_all_tokens, 24u64)} ${c_grn}${ws.metrics.total_compact_tokens}${c_rst} / ${sess.dump_all_tokens} tok (${c_grn}${tui_fmt2(saved_pct)}% saved${c_rst})\n")
+    out.push_str("  ${c_bold}Metrics :${c_rst} |S*|=${ws.metrics.total_selected} | lat=${c_cyn}${tui_fmt2(lat_us)} us${c_rst} | cov=${tui_fmt2(ws.metrics.intent_coverage)} | H=${tui_fmt2(ws.metrics.shannon_entropy_nats)} nats | KV=${tui_fmt2(kv_pct)}%\n")
+    out.push_str("  ${c_bold}Frontier:${c_rst} ${c_grn}READY${c_rst}=[${std.text.join(rf.ready_tool_ids, ", ")}]  ${c_yel}LOCKED${c_rst}=[${std.text.join(rf.locked_goal_ids, ", ")}]  ${c_cyn}DONE${c_rst}=[${std.text.join(rf.completed_prereq_ids, ", ")}]\n")
+    out.push_str("${c_dim}------------------------------------------------------------------------------------------------${c_rst}\n")
+    out.push_str("  ${c_bold}${tui_pad_r("Tool ID", 32u64)} | ${tui_pad_r("Role", 12u64)} | ${tui_pad_l("Utility", 8u64)} | ${tui_pad_l("Gain", 8u64)} | ${tui_pad_l("Tokens", 6u64)} | Gate${c_rst}\n")
+    for s in ws.selected {
+        let role_s = if s.role == ToolRole.Primary { "Primary" } else { "Prereq" }
+        let gate_s = if rf.ready_tool_ids.contains(s.tool_id) {
+            "${c_grn}READY${c_rst}"
+        } else if rf.locked_goal_ids.contains(s.tool_id) {
+            "${c_yel}LOCKED${c_rst}"
+        } else {
+            "${c_cyn}DONE${c_rst}"
+        }
+        out.push_str("  ${tui_pad_r(s.tool_id, 32u64)} | ${tui_pad_r(role_s, 12u64)} | ${tui_pad_l(tui_fmt2(s.base_utility), 8u64)} | ${tui_pad_l(tui_fmt2(s.marginal_gain), 8u64)} | ${tui_pad_l("${s.estimated_tokens}", 6u64)} | ${gate_s}\n")
+    }
+    out.push_str("${c_dim}------------------------------------------------------------------------------------------------${c_rst}\n")
+    out.push_str("  ${c_bold}TSCG Ready-Frontier Wire:${c_rst}\n")
+    for line in plan.rendered_frontier_compact.lines() {
+        out.push_str("    ${c_dim}${line}${c_rst}\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// Applies an interactive command (`:budget`, `:embedder`, `:world`, `:help`, `:quit`) or query.
+/// Returns `(output_text, should_continue)`.
+pub fn InspectorSession.handle_line(
+    mut sess: InspectorSession,
+    raw_line: str,
+) -> (str, bool) {
+    let line = raw_line.trim()
+    if line.is_empty() { return ("", true) }
+    if line == ":quit" || line == ":q" || line == "exit" {
+        return ("Exiting bloodytools inspector.\n", false)
+    }
+    if line == ":help" || line == ":h" {
+        return ("Commands:\n  <query>                     Plan working set & Ready Frontier for a query\n  :budget 4k|8k|128k          Switch ContextBudget profile\n  :embedder subword|concept   Switch embedder & rebuild hybrid index\n  :world +pred | -pred        Add or remove a WorldState predicate (watch LOCKED -> READY)\n  :quit                       Exit inspector\n", true)
+    }
+    if (try line.strip_prefix(":budget ")).ok() is .Some(b) {
+        let bt = to_ascii_lower(b.trim())
+        if bt == "4k" || bt == "slm_4k" {
+            sess.budget = ContextBudget.slm_4k()
+            sess.budget_label = "SLM-4K"
+        } else if bt == "128k" || bt == "llm_128k" {
+            sess.budget = ContextBudget.llm_128k()
+            sess.budget_label = "LLM-128K"
+        } else {
+            sess.budget = ContextBudget.slm_8k()
+            sess.budget_label = "SLM-8K"
+        }
+        return ("Switched budget -> ${sess.budget_label} (max_tools=${sess.budget.max_tools}, max_tokens=${sess.budget.max_tool_tokens})\n", true)
+    }
+    if (try line.strip_prefix(":embedder ")).ok() is .Some(e) {
+        let et = to_ascii_lower(e.trim())
+        if et == "subword" || et == "subword_hash" {
+            sess.lattice.embedder = EmbedderKind.SubwordHash
+        } else {
+            sess.lattice.embedder = EmbedderKind.SemanticConcept
+        }
+        sess.lattice.rebuild_index()
+        return ("Rebuilt index with ${tui_embedder_label(sess.lattice.embedder)}\n", true)
+    }
+    if (try line.strip_prefix(":world ")).ok() is .Some(w) {
+        let wt = w.trim()
+        if (try wt.strip_prefix("+")).ok() is .Some(p) {
+            let _ = sess.world.predicates.insert(p.trim())
+            return ("Added world predicate '${p.trim()}'\n", true)
+        } else if (try wt.strip_prefix("-")).ok() is .Some(p) {
+            let _ = sess.world.predicates.remove(p.trim())
+            return ("Removed world predicate '${p.trim()}'\n", true)
+        }
+        return ("Usage: :world +<predicate> | :world -<predicate>\n", true)
+    }
+
+    match try sess.render_query_frame(line) {
+        .Ok(frame) => (move frame, true),
+        .Err(e) => ("Inspector error: ${e.message()}\n", true),
+    }
+}
+
+priv fn tui_write(s: str) needs { std.sys.Stdio } {
+    if !s.is_empty() {
+        let _ = try std.sys.Stdio.write_out(s)
+    }
+}
+
+/// Runs `bloodytools tui [N] [--once QUERY] [--no-color]`.
+pub fn run_tui_cli(args: [str]) needs { std.sys.Stdio } {
+    let catalog_size: u64 = 500u64
+    let once_query: Option<str> = .None
+    let use_color = true
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--once" && i + 1 < args.len() {
+            once_query = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--no-color" {
+            use_color = false
+            i += 1
+        } else if (try std.num.parse_u64(a)).ok() is .Some(n) && n > 0u64 {
+            catalog_size = n
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    let sess = InspectorSession.new(catalog_size, use_color)
+    if once_query is .Some(q) {
+        let (txt, _) = sess.handle_line(q)
+        tui_write(txt)
+        return
+    }
+
+    tui_write("bloodytools Interactive Inspector (${catalog_size} tools loaded). Type a query or :help / :quit.\n")
+    let in_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        tui_write("bloodytools> ")
+        let line: Option<str> = loop {
+            let bs = in_buf.view_of()
+            let nl_pos: Option<u64> = for idx in 0u64..bs.len() {
+                if bs[idx] == '\n' { break .Some(idx) }
+            } else {
+                .None
+            }
+            if nl_pos is .Some(idx) {
+                let lb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(idx)
+                lb.push_bytes(bs[0..idx])
+                in_buf.consume(idx + 1u64)
+                break .Some(lb.to_str() ?? "")
+            }
+            let n = (try std.sys.Stdio.read_in(mut in_buf)).ok() ?? 0u64
+            if n == 0u64 {
+                if in_buf.is_empty() { break .None }
+                let rest = in_buf.to_str() ?? ""
+                in_buf.clear()
+                break .Some(move rest)
+            }
+        }
+        let .Some(cmd_line) = line else { break }
+        let (reply, keep_going) = sess.handle_line(cmd_line)
+        tui_write(reply)
+        if !keep_going { break }
+    }
+}
+
+test "tui inspector renders ready frontier and unlocks locked goals on :world toggle" {
+    let sess = InspectorSession.new(60u64, false)
+    // Turn 1: Refund order without `order:loaded` -> `orders.get_order` READY, `orders.refund_order` LOCKED
+    let (f1, keep1) = sess.handle_line("Refund customer order ORD-4821 for 2500 cents")
+    assert keep1
+    assert f1.contains("BLOODYTOOLS LIVE WORKING-SET INSPECTOR")
+    assert f1.contains("READY=[orders.get_order]")
+    assert f1.contains("LOCKED=[orders.refund_order]")
+
+    // Unlock via interactive `:world +order:loaded` -> `orders.refund_order` moves to READY!
+    let (w_msg, keep2) = sess.handle_line(":world +order:loaded")
+    assert keep2 && w_msg.contains("order:loaded")
+    let (f2, keep3) = sess.handle_line("Refund customer order ORD-4821 for 2500 cents")
+    assert keep3
+    assert f2.contains("READY=[orders.refund_order]")
+
+    let (b_msg, _) = sess.handle_line(":budget 4k")
+    assert b_msg.contains("SLM-4K")
+    let (_, keep4) = sess.handle_line(":quit")
+    assert !keep4
+}
